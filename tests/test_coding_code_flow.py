@@ -690,27 +690,27 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     resolve = coding_setup.step_resolve_code_setup
     state_type = CodeAndShipState if ship else CodeState
     state = state_type(input=CodeInput(task="Add feature", checkout=repo))
-    job = Mock(spec=JobInfo)
-    job.agent_layer_inspect.return_value = fake_inspect()
+    job = Mock(spec=JobInfo, agent_layer=Mock())
+    job.agent_layer.inspect.return_value = fake_inspect()
     agents = {n: a for n, a in AGENTS_WITH_SKILLS.items() if n != "muse"}
-    job.agent_discovery.return_value = fake_options(
+    job.agent_layer.discover.return_value = fake_options(
         agents, approvals_mode="yolo", codex_trust=ReadinessOption(ready=True)
     )
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
-    job.agent_quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
+    job.agent_layer.quota.return_value = QuotaSnapshot(by_agent={"antigravity": blocked})
     with pytest.raises(
         ValueError, match=r"antigravity: quota-blocked .*unavailable, missing_credentials"
     ):
         resolve(state, job)
-    job.agent_quota.assert_called_once_with(repo)
+    job.agent_layer.quota.assert_called_once_with(repo)
 
-    job.agent_quota.return_value = QuotaSnapshot()
+    job.agent_layer.quota.return_value = QuotaSnapshot()
     assert resolve(state, job)["setup"].orchestrator
 
     manual = manual_setup_payload()
     carbon = {"agent": "antigravity", "model": "gemini-4-carbon-high"}
     manual["reviewers"] = [manual["orchestrator"], carbon]
-    job.agent_quota.return_value = QuotaSnapshot(
+    job.agent_layer.quota.return_value = QuotaSnapshot(
         by_agent={"antigravity": blocked},
         by_model={"antigravity": {carbon["model"]: QuotaReading()}},
     )
@@ -718,8 +718,8 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     assert resolve(st_m, job)["assignment"].reviewers[1].agent.model == carbon["model"]
 
     agents["claude"] = AGENTS_WITHOUT_SKILLS["claude"]
-    job.agent_discovery.return_value = fake_options(agents)
-    job.agent_quota.return_value = quota_snap(claude=(False, 0.1))
+    job.agent_layer.discover.return_value = fake_options(agents)
+    job.agent_layer.quota.return_value = quota_snap(claude=(False, 0.1))
     st_s = state_type.model_validate(
         {"input": base_input(repo, config={"allowed_skills": {"coder": None}})}
     )

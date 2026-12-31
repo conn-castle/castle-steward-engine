@@ -140,8 +140,8 @@ def prepare(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
             f"Refusing to run PR retrospective before PR #{pr.number} is verified merged"
         )
     try:
-        available = job.available_agents(state.workdir)
-        quota = job.agent_quota(state.workdir)
+        available = job.agent_layer.available_agents(state.workdir)
+        quota = job.agent_layer.quota(state.workdir)
     except AgentLayerError as exc:
         job.warn("pr_retrospective_skipped", f"Skipped PR retrospective: {exc}")
         return {"pr_retrospective_targets": ()}

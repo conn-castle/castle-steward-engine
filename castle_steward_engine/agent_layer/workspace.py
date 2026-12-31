@@ -13,7 +13,7 @@ from typing import Final, Literal
 
 from castle_steward_engine.fsutil import hold_flock
 from castle_steward_engine.sdk.events import JobWarningEvent
-from castle_steward_engine.sdk.job import JobInfo
+from castle_steward_engine.sdk.job import ExecutionControl
 from castle_steward_engine.sdk.providers import QuotaSnapshot
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ class QuotaWarnings:
     def emit(
         self,
         snapshot: QuotaSnapshot,
-        job: JobInfo,
+        control: ExecutionControl,
         workdir: Path | None,
         history: Iterable[JobWarningEvent],
     ) -> None:
@@ -139,7 +139,7 @@ class QuotaWarnings:
                         if status in SIGN_IN_STATUSES
                         else ""
                     )
-                    job.warn(
+                    control.warn(
                         code="quota_unavailable",
                         message=f"{agent} quota {status}{reason_suffix}{hint}",
                         provider=agent,
@@ -150,7 +150,7 @@ class QuotaWarnings:
                         },
                     )
                 elif state[0] == "blocked":
-                    job.warn(
+                    control.warn(
                         code="quota_blocked",
                         message=(
                             f"{agent} subscription quota reports blocked "

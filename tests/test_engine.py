@@ -180,7 +180,7 @@ def test_inspect_list_input(tmp_path: Path) -> None:
 def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) -> None:
     seen_quota: list[QuotaSnapshot] = []
     wf = _make_workflow(
-        workdir=tmp_path, on_step=lambda info: seen_quota.append(info.agent_quota())
+        workdir=tmp_path, on_step=lambda info: seen_quota.append(info.agent_layer.quota())
     )
     asked: set[str] = set()
     lead_tools: list[str] = []
@@ -585,14 +585,14 @@ class TestCompletionCheck:
     @pytest.fixture(autouse=True)
     def setup(self, tmp_path: Path) -> None:
         self.ready, self.value = False, "v1"
-        self.pause: Engine | None = None
+        self.pause: tuple[Engine, UUID] | None = None
         self.path = tmp_path
 
         def _check(ctx: dict[str, Any]) -> WorkResult:
-            if self.pause and (job := retry._current_job.get()) is not None:
-                engine, self.pause = self.pause, None
-                engine.pause(job.job_id)
-                job.check_stop()
+            if self.pause and (control := retry._current_control.get()) is not None:
+                (engine, jid), self.pause = self.pause, None
+                engine.pause(jid)
+                control.check_stop()
             if not self.ready:
                 raise ValueError(f"not ready for {ctx['tag']}")
             return WorkResult(value=self.value)
@@ -719,7 +719,7 @@ class TestCompletionCheck:
             assert not ctx.call_tool("check_done", {}).is_error
 
         with _job(self.path, self.wf, handler_pause) as (eng, jid, al):
-            self.pause = eng
+            self.pause = (eng, jid)
             assert eng.run(jid).phase == "paused"
             eng.resume(jid)
             assert eng.run(jid).phase == "completed"
@@ -1437,7 +1437,7 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
     def probe(_state: DemoState, info: JobInfo) -> dict[str, Any]:
         assert isinstance(info, JobInfo)
         jobs.add(info)
-        info.agent_quota()
+        info.agent_layer.quota()
         return {}
 
     graph: Graph[DemoState] = Graph()
@@ -1493,7 +1493,7 @@ def test_structured_warnings_and_turn_errors(tmp_path: Path, checkout: str) -> N
             workdir = sign_in_dir
 
     def on_step(info: JobInfo) -> None:
-        info.agent_quota(workdir)
+        info.agent_layer.quota(workdir)
         info.warn("custom_note", "custom step warning")
 
     wf = _make_workflow(on_step=on_step, workdir=workdir)

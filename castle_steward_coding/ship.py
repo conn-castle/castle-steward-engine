@@ -33,6 +33,7 @@ from castle_steward_coding.state import (
 from castle_steward_engine import (
     END,
     EngineError,
+    ExecutionControl,
     Graph,
     JobInfo,
     Turn,
@@ -112,7 +113,7 @@ def _fetch_pr_comments(state: ShipStateBase) -> tuple[github.PrComment, ...]:
 
 def _refresh_pr(
     state: ShipStateBase,
-    job: JobInfo,
+    control: ExecutionControl,
     pr: models.PullRequest,
     *,
     deadline: float,
@@ -135,7 +136,7 @@ def _refresh_pr(
             head = observed.head_sha
         if for_repair:
             # Take one snapshot with normal GitHub retries, without polling pending CI.
-            with retry.scope(stop_check=job.check_stop):
+            with retry.scope(stop_check=control.check_stop):
                 observed = github.pr_readiness(
                     state.workdir,
                     head,
@@ -151,7 +152,7 @@ def _refresh_pr(
                 expected_base=state.base_branch,
                 poll_seconds=cfg.readiness_poll_seconds,
                 timeout_seconds=max(0, deadline - time.monotonic()),
-                check_stop=job.check_stop,
+                check_stop=control.check_stop,
                 wait_for_registration=head not in seen_heads,
             )
         if (observed.pr_number, observed.url) != (pr.number, pr.url):
@@ -311,7 +312,11 @@ def _step_admin_merge(state: ShipStateBase, job: JobInfo) -> ShipStateUpdate:
 
 
 def _merge_past_lock(
-    state: ShipStateBase, job: JobInfo, readiness: github.PrReadiness, *, admin: bool = False
+    state: ShipStateBase,
+    control: ExecutionControl,
+    readiness: github.PrReadiness,
+    *,
+    admin: bool = False,
 ) -> github.MergeOutcome | None:
     """Merge the exact head. Return None if GitHub's merge lock outlasts the wait."""
     # Every call rechecks the PR and its feedback before merging.
@@ -326,7 +331,7 @@ def _merge_past_lock(
     )
     with suppress(github.MergeInProgressError):
         return merge()
-    job.warn(
+    control.warn(
         "merge_in_progress",
         f"GitHub is already processing a merge for PR #{readiness.pr_number}. "
         f"Retrying for up to {_MERGE_IN_PROGRESS_SECONDS:g}s.",
@@ -334,13 +339,15 @@ def _merge_past_lock(
     # The scope also bounds API retries, so an outage cannot extend the wait.
     with retry.scope(timeout=_MERGE_IN_PROGRESS_SECONDS):
         while retry.remaining_seconds() > _MERGE_IN_PROGRESS_POLL_SECONDS:
-            retry.interruptible_sleep(_MERGE_IN_PROGRESS_POLL_SECONDS, job.check_stop)
+            retry.interruptible_sleep(_MERGE_IN_PROGRESS_POLL_SECONDS, control.check_stop)
             with suppress(github.MergeInProgressError, retry.TransientExternalError):
                 return merge()
     return None
 
 
-def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipStateUpdate:
+def _merge_in_turn(
+    state: ShipStateBase, control: ExecutionControl, deadline: float
+) -> ShipStateUpdate:
     """Keep the turn for routine updates and CI. Return other blockers to the workflow."""
     pr = state.require_pr()
     cfg = state.require_config()
@@ -348,8 +355,8 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
     # Zero disables CI polling, but still permits one update and an immediate check.
     remaining = 1 + cfg.max_readiness_retries if cfg.readiness_timeout_seconds else 1
     while True:
-        job.check_stop()
-        outcome = _merge_past_lock(state, job, readiness)
+        control.check_stop()
+        outcome = _merge_past_lock(state, control, readiness)
         if outcome is None:
             reason = f"Could not confirm that GitHub finished an earlier merge of PR #{pr.number}."
             return _merge_blocked(state, pr, (reason,), recheck=True)
@@ -373,11 +380,11 @@ def _merge_in_turn(state: ShipStateBase, job: JobInfo, deadline: float) -> ShipS
                     state.workdir,
                     outcome,
                     poll_seconds=cfg.readiness_poll_seconds,
-                    check_stop=job.check_stop,
+                    check_stop=control.check_stop,
                 )
             except github.BranchUpdateRejected as exc:
                 return _merge_blocked(state, pr, (str(exc),), recheck=True)
-        pr = _refresh_pr(state, job, pr, deadline=0 if expired else deadline, observed=outcome)
+        pr = _refresh_pr(state, control, pr, deadline=0 if expired else deadline, observed=outcome)
         assert pr.current.readiness is not None
         readiness = pr.current.readiness
         if not expired and readiness.eligible:

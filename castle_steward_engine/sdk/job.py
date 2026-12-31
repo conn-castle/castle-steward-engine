@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 from uuid import UUID
 
 from pydantic import (
@@ -98,38 +97,11 @@ class AnsweredQuestion(BaseModel):
     reply: QuestionsReply
 
 
-@dataclass(frozen=True)
-class StartInfo(ABC):
-    """Job ID and fast local Agent Layer checks available before the job is recorded."""
+class ExecutionControl(Protocol):
+    """Stop checks and warnings for the running node."""
 
-    job_id: UUID
-
-    @abstractmethod
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect: ...
-
-    @abstractmethod
-    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery: ...
-
-    def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
-        """Return available agents reported by Agent Layer for `workdir`."""
-        return self.agent_discovery(workdir).agents
-
-
-@dataclass(frozen=True)
-class JobInfo(StartInfo):
-    """Read-only job metadata and host capabilities passed to step nodes."""
-
-    artifacts_dir: Path
-    # Original start time of the serialized step, including on replay.
-    step_started_at: datetime | None = field(default=None, kw_only=True)
-
-    @abstractmethod
-    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
-
-    @abstractmethod
     def check_stop(self) -> None: ...
 
-    @abstractmethod
     def warn(
         self,
         code: str,
@@ -139,22 +111,77 @@ class JobInfo(StartInfo):
         details: Mapping[str, JsonValue] | None = None,
     ) -> None: ...
 
-    @abstractmethod
-    def claim_target_path(self, path: Path) -> None: ...
 
-    @abstractmethod
-    def claimed_target_path(self) -> Path | None: ...
+class StartAgentLayerAccess(Protocol):
+    """Fast, local, read-only Agent Layer access available before the job is recorded."""
 
-    @abstractmethod
-    def sync_worktree_if_unsynced(self, workdir: Path) -> None: ...
+    def inspect(self, workdir: Path) -> AgentLayerInspect: ...
 
-    @abstractmethod
-    def failed_agents_since_resume(self, node: str) -> frozenset[str]: ...
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery: ...
 
-    @abstractmethod
-    def start_jobs(self, jobs: Sequence[ChildJob]) -> tuple[UUID, ...]:
-        """Start non-blocking children once per step. Replay the same jobs in the same order."""
+    def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]: ...
+
+
+class ProviderAccess(Protocol):
+    """Read-only provider data for choosing agents."""
+
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery: ...
+
+    def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]: ...
+
+    def quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
+
+
+class AgentLayerAccess(StartAgentLayerAccess, ProviderAccess, Protocol):
+    """Full Agent Layer access for a running job."""
+
+    def sync(self, workdir: Path) -> None:
+        """Run `al sync` in `workdir` if it has not been synced."""
         ...
 
-    @abstractmethod
-    def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]: ...
+
+class TargetClaim(Protocol):
+    """The job's durable, exclusive claim on its target path."""
+
+    def claim(self, path: Path) -> None: ...
+
+    def claimed(self) -> Path | None: ...
+
+
+@dataclass(frozen=True)
+class StartInfo:
+    """Job ID and fast local Agent Layer checks available before the job is recorded."""
+
+    job_id: UUID
+    agent_layer: StartAgentLayerAccess = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class JobInfo(StartInfo):
+    """Read-only job metadata and host capabilities passed to step nodes."""
+
+    agent_layer: AgentLayerAccess = field(repr=False, compare=False)
+    artifacts_dir: Path
+    target: TargetClaim = field(repr=False, compare=False)
+    _control: ExecutionControl = field(repr=False, compare=False)
+    failed_agents_since_resume: Callable[[str], frozenset[str]] = field(repr=False, compare=False)
+    answered_agent_questions: Callable[[], tuple[AnsweredQuestion, ...]] = field(
+        repr=False, compare=False
+    )
+    # Starts non-blocking children once per step. Replay the same jobs in the same order.
+    start_jobs: Callable[[Sequence[ChildJob]], tuple[UUID, ...]] = field(repr=False, compare=False)
+    # Original start time of the serialized step, including on replay.
+    step_started_at: datetime | None = field(default=None, kw_only=True)
+
+    def check_stop(self) -> None:
+        self._control.check_stop()
+
+    def warn(
+        self,
+        code: str,
+        message: str,
+        *,
+        provider: str | None = None,
+        details: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        self._control.warn(code, message, provider=provider, details=details)

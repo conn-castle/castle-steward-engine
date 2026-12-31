@@ -272,8 +272,7 @@ def test_worktree_retry_checks_registration(
         repo,
         branch_name="feat/retry",
         job_id=jid,
-        claim_path=claims.append,
-        claimed_path=lambda: claims[-1] if claims else None,
+        target=Mock(claim=claims.append, claimed=lambda: claims[-1] if claims else None),
         check_stop=lambda: None,
     )
     claimed = create_wt()
@@ -304,11 +303,18 @@ def test_worktree_retry_checks_registration(
 @pytest.mark.parametrize("change", ["branch", "clone", "unclaimed"])
 def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -> None:
     repo, origin = _init_repo_with_origin(tmp_path)
-    job = Mock(job_id=uuid4())
-    refresh = partial(worktree.refresh_detached_worktree, repo, job, None)
+    target = Mock()
+    refresh = partial(
+        worktree.refresh_detached_worktree,
+        repo,
+        None,
+        job_id=uuid4(),
+        target=target,
+        check_stop=lambda: None,
+    )
     path, _ = refresh()
-    job.claim_target_path.assert_called_once_with(path)
-    job.claimed_target_path.return_value = None if change == "unclaimed" else path
+    target.claim.assert_called_once_with(path)
+    target.claimed.return_value = None if change == "unclaimed" else path
     if change == "branch":
         _git(path, "switch", "-c", "feat/other")
     elif change == "clone":
@@ -319,7 +325,7 @@ def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -
     with pytest.raises(GitError, match="not this job's detached worktree"):
         refresh()
     with pytest.raises(GitError, match="not this job's detached worktree"):
-        worktree.remove_detached_worktree(repo, job, path)
+        worktree.remove_detached_worktree(repo, path, target)
     assert (path / "README.md").read_text(encoding="utf-8") == "unsaved"
 
 
@@ -338,7 +344,9 @@ def test_worktree_collisions_branch_validation_and_lock_release(
         return None
 
     create_wt = partial(
-        worktree.create_linked_worktree, claim_path=_noop, claimed_path=_noop, check_stop=_noop
+        worktree.create_linked_worktree,
+        target=Mock(claim=_noop, claimed=_noop),
+        check_stop=_noop,
     )
     for bad in ("-dev", " dev", "dev\n", "a..b", "a.lock", "a//b", "HEAD", "a\0b"):
         with pytest.raises(ValidationError, match="base_branch"):

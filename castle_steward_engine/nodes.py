@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, cast
 from uuid import UUID, uuid5
@@ -15,8 +16,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine.agent_layer import AgentLayerClient
-from castle_steward_engine.agent_layer.workspace import agent_layer_lock
+from castle_steward_engine.agent_layer import AgentLayerAdapter
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -47,10 +47,9 @@ from castle_steward_engine.sdk.job import (
     ChildJob,
     ChildResult,
     JobInfo,
-    StartInfo,
 )
-from castle_steward_engine.sdk.providers import AgentDiscovery, AgentLayerInspect, QuotaSnapshot
-from castle_steward_engine.sdk.retry import _current_job
+from castle_steward_engine.sdk.providers import QuotaSnapshot
+from castle_steward_engine.sdk.retry import _current_control
 from castle_steward_engine.sdk.roles import (
     CHECK_DONE_TOOL_NAME,
     WAIT_GATEKEEPER_ROLE,
@@ -144,47 +143,15 @@ def _raise_if_draining(runtime: Runtime[RunContext]) -> None:
         raise GraphDrained(runtime.drain_reason or DrainReason.PAUSE_REQUESTED)
 
 
-def _job_info(runtime: Runtime[RunContext], node: str) -> _JobInfo:
-    context = runtime.context
-    return _JobInfo(context.job_id, context.artifacts_dir, runtime, node)
-
-
 @dataclass(frozen=True)
-class AdmissionInfo(StartInfo):
-    """`StartInfo` for `Engine.start()`, where no job exists yet to pause or stop."""
+class _NodeControl:
+    """`ExecutionControl` for one running node."""
 
-    _agent_layer: AgentLayerClient = field(repr=False, compare=False)
-
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with agent_layer_lock(workdir, lambda: None, inspect=True):
-            return self._agent_layer.inspect_config(workdir)
-
-    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery:
-        return self._agent_layer.discover(workdir)
-
-
-@dataclass(frozen=True)
-class _JobInfo(JobInfo):
-    _runtime: Runtime[RunContext] = field(repr=False, compare=False)
-    _node: str = field(repr=False, compare=False)
-
-    def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with agent_layer_lock(workdir, self.check_stop, inspect=True):
-            return self._runtime.context.agent_layer.inspect_config(workdir)
-
-    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery:
-        return self._runtime.context.agent_layer.discover(workdir)
-
-    def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
-        context = self._runtime.context
-        snapshot = context.agent_layer.quota(workdir)
-        context.quota_warnings.emit(
-            snapshot, self, workdir or context.default_workdir, context.job_warnings()
-        )
-        return snapshot
+    runtime: Runtime[RunContext]
+    node: str
 
     def check_stop(self) -> None:
-        _raise_if_draining(self._runtime)
+        _raise_if_draining(self.runtime)
 
     def warn(
         self,
@@ -195,76 +162,102 @@ class _JobInfo(JobInfo):
         details: Mapping[str, JsonValue] | None = None,
     ) -> None:
         _emit_job_warning(
-            self._runtime.context,
+            self.runtime.context,
             code=code,
             message=message,
-            node=self._node,
+            node=self.node,
             provider=provider,
             details=details,
         )
 
-    def claim_target_path(self, path: Path) -> None:
-        self._runtime.context.store.claim_target_path(self.job_id, path)
 
-    def claimed_target_path(self) -> Path | None:
-        return self._runtime.context.store.claimed_target_path(self.job_id)
+@dataclass(frozen=True)
+class _StoreTargetClaim:
+    """`TargetClaim` recorded on the job's row."""
 
-    def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        with agent_layer_lock(workdir, self.check_stop):
-            self._runtime.context.agent_layer.sync_if_unsynced(workdir)
+    context: RunContext
 
-    def failed_agents_since_resume(self, node: str) -> frozenset[str]:
-        context = self._runtime.context
-        agents: set[str] = set()
-        for row in context.store.list_job_events(
-            context.job_id, types=("job_resumed", "turn_completed")
+    def claim(self, path: Path) -> None:
+        self.context.store.claim_target_path(self.context.job_id, path)
+
+    def claimed(self) -> Path | None:
+        return self.context.store.claimed_target_path(self.context.job_id)
+
+
+def _failed_agents_since_resume(context: RunContext, node: str) -> frozenset[str]:
+    agents: set[str] = set()
+    for row in context.store.list_job_events(
+        context.job_id, types=("job_resumed", "turn_completed")
+    ):
+        if row.type == "job_resumed":
+            agents.clear()
+            continue
+        ev = TurnCompletedEvent.model_validate_json(
+            row.payload_json, extra="ignore", context={"stored": True}
+        )
+        if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
+            agents.add(ev.agent.agent)
+    return frozenset(agents)
+
+
+def _start_jobs(
+    runtime: Runtime[RunContext], node: str, jobs: Sequence[ChildJob]
+) -> tuple[UUID, ...]:
+    """Start one atomic batch per step. Replays must supply the same ordered jobs."""
+    context = runtime.context
+    assert runtime.execution_info is not None
+    task_id = runtime.execution_info.task_id
+    records = _build_child_records(context, task_id, jobs, blocking=False)
+    ids = tuple(record.job_id for record in records)
+    # Committed batches are contiguous. Probe one past the end for shorter replays.
+    next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")
+    existing = context.store.get_jobs_by_ids((*ids, next_id))
+    if existing:
+        if len(existing) != len(records) or any(
+            (prev := existing[rec.job_id]).workflow != rec.workflow
+            or prev.input_json != rec.input_json
+            for rec in records
         ):
-            if row.type == "job_resumed":
-                agents.clear()
-                continue
-            ev = TurnCompletedEvent.model_validate_json(
-                row.payload_json, extra="ignore", context={"stored": True}
-            )
-            if ev.node == node and ev.outcome in (TurnOutcome.FAILED, TurnOutcome.CANCELLED):
-                agents.add(ev.agent.agent)
-        return frozenset(agents)
-
-    def start_jobs(self, jobs: Sequence[ChildJob]) -> tuple[UUID, ...]:
-        """Start one atomic batch per step. Replays must supply the same ordered jobs."""
-        context = self._runtime.context
-        assert self._runtime.execution_info is not None
-        task_id = self._runtime.execution_info.task_id
-        records = _build_child_records(context, task_id, jobs, blocking=False)
-        ids = tuple(record.job_id for record in records)
-        # Committed batches are contiguous. Probe one past the end for shorter replays.
-        next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")
-        existing = context.store.get_jobs_by_ids((*ids, next_id))
-        if existing:
-            if len(existing) != len(records) or any(
-                (prev := existing[rec.job_id]).workflow != rec.workflow
-                or prev.input_json != rec.input_json
-                for rec in records
-            ):
-                raise EngineError(
-                    f"Inconsistent start_jobs replay for node {self._node!r} task {task_id!r}"
-                )
-            return ids
-        if records:
-            context.store.create_jobs(records)
+            raise EngineError(f"Inconsistent start_jobs replay for node {node!r} task {task_id!r}")
         return ids
+    if records:
+        context.store.create_jobs(records)
+    return ids
 
-    def answered_agent_questions(self) -> tuple[AnsweredQuestion, ...]:
-        answered: list[AnsweredQuestion] = []
-        for row in self._runtime.context.store.list_waits(self.job_id):
-            if row.session_name is None or row.reply_json is None:
-                continue
-            wait = parse_wait(row.wait_json)
-            if not isinstance(wait, QuestionsWait):
-                continue
-            reply = validate_wait_reply(wait, json.loads(row.reply_json), tolerant=True)
-            assert isinstance(reply, QuestionsReply)
-            answered.append(AnsweredQuestion(node=row.node, wait=wait, reply=reply))
-        return tuple(answered)
+
+def _answered_agent_questions(context: RunContext) -> tuple[AnsweredQuestion, ...]:
+    answered: list[AnsweredQuestion] = []
+    for row in context.store.list_waits(context.job_id):
+        if row.session_name is None or row.reply_json is None:
+            continue
+        wait = parse_wait(row.wait_json)
+        if not isinstance(wait, QuestionsWait):
+            continue
+        reply = validate_wait_reply(wait, json.loads(row.reply_json), tolerant=True)
+        assert isinstance(reply, QuestionsReply)
+        answered.append(AnsweredQuestion(node=row.node, wait=wait, reply=reply))
+    return tuple(answered)
+
+
+def _job_info(runtime: Runtime[RunContext], node: str) -> JobInfo:
+    context = runtime.context
+    control = _NodeControl(runtime, node)
+
+    def warn_quota(snapshot: QuotaSnapshot, workdir: Path | None) -> None:
+        context.quota_warnings.emit(
+            snapshot, control, workdir or context.default_workdir, context.job_warnings()
+        )
+
+    return JobInfo(
+        job_id=context.job_id,
+        agent_layer=AgentLayerAdapter(context.agent_layer, control.check_stop, warn_quota),
+        artifacts_dir=context.artifacts_dir,
+        target=_StoreTargetClaim(context),
+        _control=control,
+        failed_agents_since_resume=partial(_failed_agents_since_resume, context),
+        answered_agent_questions=partial(_answered_agent_questions, context),
+        start_jobs=partial(_start_jobs, runtime, node),
+    )
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -511,7 +504,10 @@ def _run_wait_gatekeeper(
 
     def _ask(current_state: Any) -> Turn:
         raw = gatekeeper.ask(
-            current_state, wait, caller_session.agent, _job_info(runtime, node_name)
+            current_state,
+            wait,
+            caller_session.agent,
+            _job_info(runtime, node_name).agent_layer,
         )
         return replace(
             raw,
@@ -627,7 +623,7 @@ def _run_agent_turns(
                 continue
 
         try:
-            with _current_job.set(_job_info(runtime, node.name)):
+            with _current_control.set(_NodeControl(runtime, node.name)):
                 kind, payload = SessionDir.read_outcome(
                     turn_dir, expects=node.expects, context=initial_turn.context, check_fn=check_fn
                 )
@@ -779,7 +775,7 @@ def make_step_runner(
             job = replace(job, step_started_at=started_at)
             _raise_if_draining(runtime)
         context.emit(StepEvent, type="step_started", node=node.name)
-        with _current_job.set(job):
+        with _current_control.set(job):
             update = _validate_state_update(node.name, validators, node.fn(state, job))
         summary = _node_summary(context, node.name, node.summary, state, update)
         context.emit(StepEvent, type="step_completed", node=node.name, summary=summary)

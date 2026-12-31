@@ -33,6 +33,7 @@ from castle_steward_engine import (
     AgentSpec,
     Graph,
     JobInfo,
+    ProviderAccess,
     Turn,
     Wait,
     WaitGatekeeper,
@@ -100,8 +101,8 @@ def _refresh_simplifier(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpda
     assert isinstance(assignment, routing.Assignment) and assignment.simplifier is not None
     config = state.require_config()
     needs_skills = config.allowed_skills.coder is not None
-    quota = job.agent_quota(state.workdir)
-    available = job.available_agents(state.workdir)
+    quota = job.agent_layer.quota(state.workdir)
+    available = job.agent_layer.available_agents(state.workdir)
     if state.is_manual_setup():
         # Every manual reviewer must succeed before this gate, so no failed provider remains.
         routing.require_manual_agent(
@@ -213,15 +214,17 @@ def _address_human_review_turn(state: CodeState) -> Turn:
     )
 
 
-def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
+def gatekeeper_turn(
+    state: WorkflowState, wait: Wait, caller: AgentSpec, providers: ProviderAccess
+) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
-    available = job.available_agents(workdir)
+    available = providers.available_agents(workdir)
     _, spec = routing.select_gatekeeper(
         caller=caller,
         policy=state.require_config().routing,
         available=available,
-        quota=job.agent_quota(workdir),
+        quota=providers.quota(workdir),
     )
     return Turn(
         session="gatekeeper",

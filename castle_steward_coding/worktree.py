@@ -18,7 +18,7 @@ from castle_steward_coding.git_ops import (
     verify_checkout_root,
 )
 from castle_steward_coding.github import merged_pr_head
-from castle_steward_engine import JobInfo, JobStateError, hold_flock, retry
+from castle_steward_engine import JobStateError, TargetClaim, hold_flock, retry
 
 _WORKTREES_REL_DIR = Path(".agent-layer/worktrees")
 _DEFAULT_BRANCH_FALLBACKS = ("main", "master")
@@ -395,8 +395,7 @@ def create_linked_worktree(
     branch_name: str,
     base_branch: str | None = None,
     job_id: UUID,
-    claim_path: Callable[[Path], None],
-    claimed_path: Callable[[], Path | None],
+    target: TargetClaim,
     check_stop: Callable[[], None],
 ) -> Path:
     """Create and claim a worktree on new `branch_name` from a freshly fetched origin branch.
@@ -416,7 +415,7 @@ def create_linked_worktree(
 
     def create() -> Path:
         ordered = candidates
-        if (claimed := claimed_path()) is not None:
+        if (claimed := target.claimed()) is not None:
             ordered = sorted(candidates, key=lambda candidate: candidate[1].resolve() != claimed)
             branch, path = ordered[0]
             if (
@@ -435,7 +434,7 @@ def create_linked_worktree(
             ):
                 continue
             try:
-                claim_path(path)
+                target.claim(path)
             except JobStateError:
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -449,9 +448,9 @@ def create_linked_worktree(
     return _prepare_worktree(repo_root, create, check_stop)
 
 
-def _require_own_detached_worktree(path: Path, repo_root: Path, job: JobInfo) -> None:
+def _require_own_detached_worktree(path: Path, repo_root: Path, target: TargetClaim) -> None:
     """Refuse to discard anything at `path` except the detached worktree this job claimed."""
-    if job.claimed_target_path() != path.resolve() or not _can_reuse_claimed_worktree(
+    if target.claimed() != path.resolve() or not _can_reuse_claimed_worktree(
         path, "HEAD", repo_root
     ):
         raise GitError(
@@ -461,32 +460,37 @@ def _require_own_detached_worktree(path: Path, repo_root: Path, job: JobInfo) ->
 
 
 def refresh_detached_worktree(
-    checkout: Path, job: JobInfo, base_branch: str | None
+    checkout: Path,
+    base_branch: str | None,
+    *,
+    job_id: UUID,
+    target: TargetClaim,
+    check_stop: Callable[[], None],
 ) -> tuple[Path, str]:
     """Create or reset this job's read-only worktree at the freshly fetched base."""
     repo_root = primary_repo_root(checkout)
-    path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job.job_id}"
+    path = repo_root / _WORKTREES_REL_DIR / f"cleanup-{job_id}"
 
     def refresh() -> None:
         start_ref = _fetch_base(repo_root, base_branch)
         if os.path.lexists(path):
-            _require_own_detached_worktree(path, repo_root, job)
+            _require_own_detached_worktree(path, repo_root, target)
             run_git(path, "checkout", "--force", "--detach", start_ref)
             run_git(path, "clean", "-fd")
         else:
-            job.claim_target_path(path)
+            target.claim(path)
             # --force replaces the registration left behind if the directory was deleted.
             run_git(repo_root, "worktree", "add", "--force", "--detach", str(path), start_ref)
 
-    _prepare_worktree(repo_root, refresh, job.check_stop)
+    _prepare_worktree(repo_root, refresh, check_stop)
     return path, head_sha(path)
 
 
-def remove_detached_worktree(checkout: Path, job: JobInfo, path: Path) -> None:
+def remove_detached_worktree(checkout: Path, path: Path, target: TargetClaim) -> None:
     """Remove a worktree from `refresh_detached_worktree`, if it still exists."""
     if os.path.lexists(path):
         repo_root = primary_repo_root(checkout)
-        _require_own_detached_worktree(path, repo_root, job)
+        _require_own_detached_worktree(path, repo_root, target)
         run_git(repo_root, "worktree", "remove", "--force", str(path))
 
 
