@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
@@ -185,12 +185,11 @@ class AgentLayerClient(Protocol):
 
 
 @dataclass(frozen=True)
-class AgentLayerAdapter:
-    """`AgentLayerAccess` over a client. The defaults suit admission, before a job can stop."""
+class StartAgentLayerAdapter:
+    """`StartAgentLayerAccess` over a client. By default there is no job to stop."""
 
     _client: AgentLayerClient
     check_stop: Callable[[], None] = lambda: None
-    on_quota: Callable[[QuotaSnapshot, Path | None], None] = lambda _snapshot, _workdir: None
 
     def inspect(self, workdir: Path) -> AgentLayerInspect:
         with agent_layer_lock(workdir, self.check_stop, inspect=True):
@@ -201,6 +200,13 @@ class AgentLayerAdapter:
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         return self.discover(workdir).agents
+
+
+@dataclass(frozen=True)
+class AgentLayerAdapter(StartAgentLayerAdapter):
+    """`AgentLayerAccess` for a running job."""
+
+    on_quota: Callable[[QuotaSnapshot, Path | None], None] = field(kw_only=True)
 
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         snapshot = self._client.quota(workdir)

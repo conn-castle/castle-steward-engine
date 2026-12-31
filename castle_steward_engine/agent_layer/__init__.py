@@ -7,6 +7,7 @@ from castle_steward_engine.agent_layer.client import (
     AgentLayerClient,
     DispatchOutput,
     DispatchResult,
+    StartAgentLayerAdapter,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "AgentLayerClient",
     "DispatchOutput",
     "DispatchResult",
+    "StartAgentLayerAdapter",
 ]

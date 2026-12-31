@@ -18,7 +18,7 @@ from langgraph.runtime import RunControl
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
-from castle_steward_engine.agent_layer import AgentLayer, AgentLayerAdapter, AgentLayerClient
+from castle_steward_engine.agent_layer import AgentLayer, AgentLayerClient, StartAgentLayerAdapter
 from castle_steward_engine.checkpoints import CheckpointAdapter
 from castle_steward_engine.db import utc_now
 from castle_steward_engine.errors import (
@@ -430,7 +430,7 @@ class Engine:
             )
             try:
                 workflow_def.validate_start(
-                    state, StartInfo(job.job_id, AgentLayerAdapter(self.agent_layer))
+                    state, StartInfo(job.job_id, StartAgentLayerAdapter(self.agent_layer))
                 )
             except (ValueError, OSError, EngineError) as exc:
                 raise StartRejectedError(f"Cannot start {workflow}: {exc}") from exc

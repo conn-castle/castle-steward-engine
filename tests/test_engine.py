@@ -177,6 +177,15 @@ def test_inspect_list_input(tmp_path: Path) -> None:
         assert eng.run(job_id).input == ["one", "two"]
 
 
+def test_start_check_cannot_sync_or_read_quota(tmp_path: Path) -> None:
+    received: list[Any] = []
+    wf = replace(_make_workflow(), validate_start=lambda _s, info: received.append(info))
+    with _job(tmp_path, wf, inputs={"items": ["a"]}):
+        (info,) = received
+    assert hasattr(info.agent_layer, "inspect")
+    assert not hasattr(info.agent_layer, "sync") and not hasattr(info.agent_layer, "quota")
+
+
 def test_fanout_parallel_ask_partial_reply_exclusivity_and_loop(tmp_path: Path) -> None:
     seen_quota: list[QuotaSnapshot] = []
     wf = _make_workflow(

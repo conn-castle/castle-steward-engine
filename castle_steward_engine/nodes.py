@@ -179,7 +179,7 @@ class _NodeServices:
 
     def agent_layer(self) -> AgentLayerAdapter:
         return AgentLayerAdapter(
-            self._runtime.context.agent_layer, self.check_stop, self._warn_quota
+            self._runtime.context.agent_layer, self.check_stop, on_quota=self._warn_quota
         )
 
     def _warn_quota(self, snapshot: QuotaSnapshot, workdir: Path | None) -> None:
