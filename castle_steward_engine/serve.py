@@ -47,6 +47,7 @@ from castle_steward_engine.dispatch_api import (
     dispatch_routes,
 )
 from castle_steward_engine.errors import (
+    AgentLayerError,
     DuplicateDeviceError,
     EngineDrainingError,
     EngineError,
@@ -677,7 +678,10 @@ class _ApiHandlers:
 
     async def post_control(self, request: Request, *, action: str) -> Response:
         job_id: UUID = request.path_params["job_id"]
-        updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
+        try:
+            updated = await run_in_threadpool(getattr(self._supervisor, action), job_id)
+        except AgentLayerError as exc:
+            raise HTTPException(502, detail=str(exc)) from exc
         return _json(updated)
 
     async def get_waits(self, request: Request) -> Response:

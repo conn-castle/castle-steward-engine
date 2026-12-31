@@ -642,6 +642,7 @@ class Supervisor:
             self._sync_events_and_notify()
 
     def resume(self, job_id: UUID) -> JobStatus:
+        """Resume a job, retrying a failed first turn fresh if its conversation is lost."""
         with self._cond:
             while job_id in self._resuming:
                 self._cond.wait()
@@ -651,7 +652,7 @@ class Supervisor:
         dropped_handle = False
         stopped = False
         try:
-            status = self.engine.resume(job_id)
+            status = self.engine.resume(job_id, auto_fresh_retry=True)
         finally:
             with self._cond:
                 try:

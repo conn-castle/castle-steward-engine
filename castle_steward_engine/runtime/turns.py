@@ -375,15 +375,30 @@ def cancel_untracked_reservation(
         )
 
 
-def _fresh_retry_target(
+def _can_continue(agent_layer: AgentLayerClient, session: SessionRecord) -> bool:
+    """Return whether `session` has a resumable conversation, releasing the probe reservation."""
+    try:
+        probe = agent_layer.reserve_continue(session.workdir_path, session.al_handle)
+    except NoProviderConversationError:
+        return False
+    cancel_untracked_reservation(
+        agent_layer,
+        session.workdir_path,
+        probe.invocation_id,
+        job_id=session.job_id,
+        session_name=session.session_name,
+    )
+    return True
+
+
+def _stopped_turns(
     store: Store,
-    job: JobRecord,
+    job_id: UUID,
     *,
     next_nodes: Sequence[str],
-    session_name: str | None = None,
-) -> tuple[SessionRecord, TurnRecord]:
-    """Resolve the single failed or cancelled first turn eligible for a fresh retry."""
-    job_id = job.job_id
+    session_name: str | None,
+) -> list[tuple[SessionRecord, TurnRecord]]:
+    """Return the failed or cancelled turns behind the job's current failure or pause."""
     failure = store.latest_job_failure(job_id)
     invocation_id = (
         None
@@ -392,7 +407,7 @@ def _fresh_retry_target(
     )
     # Failures recorded without an invocation (pre-upgrade or paused jobs) fall back to the
     # pending nodes and fail closed when more than one stopped turn is present.
-    stopped = [
+    return [
         (session, turn)
         for session, turn in store.list_latest_session_turns(job_id)
         if turn.status in (TurnStatus.FAILED, TurnStatus.CANCELLED)
@@ -404,11 +419,22 @@ def _fresh_retry_target(
             else not next_nodes or turn.node in next_nodes
         )
     ]
+
+
+def _fresh_retry_target(
+    store: Store,
+    job_id: UUID,
+    stopped: Sequence[tuple[SessionRecord, TurnRecord]],
+    *,
+    session_name: str | None,
+) -> tuple[SessionRecord, TurnRecord]:
+    """Resolve the single failed or cancelled first turn eligible for a fresh retry."""
     if len(stopped) > 1:
         names = ", ".join(sorted({session.session_name for session, _ in stopped}))
         raise JobStateError(
             f"Cannot fresh-retry job {job_id}: multiple failed or cancelled turns are "
-            f"eligible ({names}); pass --session <name> or run a normal resume first"
+            f"eligible ({names}); run `stew-engine resume {job_id}` with "
+            "`--allow-fresh-retry --session <name>`, or without flags to resume normally"
         )
     if not stopped:
         detail = (
@@ -433,8 +459,12 @@ def reserve_fresh_retry_turn(
     *,
     next_nodes: Sequence[str],
     session_name: str | None = None,
-) -> tuple[Path, TurnRecord]:
-    """Reserve a replacement first-turn handle so any runner version adopts it on resume."""
+    only_if_needed: bool = False,
+) -> tuple[Path, TurnRecord] | None:
+    """Reserve a replacement first-turn handle so any runner version adopts it on resume.
+
+    With `only_if_needed`, return None when every stopped turn can be continued normally.
+    """
     job_id = job.job_id
     if (
         job.ended_at is not None
@@ -442,24 +472,14 @@ def reserve_fresh_retry_turn(
         or (job.desired_state != DesiredState.PAUSED and job.last_error is None)
     ):
         raise JobStateError(f"Cannot fresh-retry job {job_id}: job is not failed or paused")
-    session, failed_turn = _fresh_retry_target(
-        store, job, next_nodes=next_nodes, session_name=session_name
-    )
+    stopped = _stopped_turns(store, job_id, next_nodes=next_nodes, session_name=session_name)
+    if only_if_needed and all(_can_continue(agent_layer, session) for session, _ in stopped):
+        return None
+    session, failed_turn = _fresh_retry_target(store, job_id, stopped, session_name=session_name)
     # Read local prompt/context before touching external reservations.
     turn_context = SessionDir.read_turn_context(failed_turn.prompt_file.parent)
     prompt = failed_turn.prompt_file.read_text(encoding="utf-8")
-    try:
-        probe = agent_layer.reserve_continue(session.workdir_path, session.al_handle)
-    except NoProviderConversationError:
-        pass
-    else:
-        cancel_untracked_reservation(
-            agent_layer,
-            session.workdir_path,
-            probe.invocation_id,
-            job_id=job_id,
-            session_name=session.session_name,
-        )
+    if not only_if_needed and _can_continue(agent_layer, session):
         raise JobStateError(
             f"Cannot fresh-retry job {job_id}: session {session.session_name!r} can still "
             "be continued normally; use plain resume instead"
@@ -500,8 +520,7 @@ def reserve_fresh_retry_turn(
         )
         raise
     logger.warning(
-        "Job %s: confirmed fresh retry reserved a replacement handle for session %r "
-        "(turn %s attempt %d)",
+        "Job %s: fresh retry reserved a replacement handle for session %r (turn %s attempt %d)",
         job_id,
         session.session_name,
         failed_turn.turn_key,

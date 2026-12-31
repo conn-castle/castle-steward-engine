@@ -541,11 +541,21 @@ class Engine:
             return self.inspect(job_id)
 
     def _resume_locked(
-        self, job_id: UUID, *, allow_fresh_retry: bool, session_name: str | None
+        self,
+        job_id: UUID,
+        *,
+        allow_fresh_retry: bool,
+        auto_fresh_retry: bool,
+        session_name: str | None,
     ) -> JobStatus:
         reserved_fresh = None
-        if allow_fresh_retry:
-            job = self.store.get_job(job_id)
+        job = self.store.get_job(job_id)
+        is_failed = (
+            job.last_error is not None
+            and job.ended_at is None
+            and job.desired_state != DesiredState.ABANDONED
+        )
+        if allow_fresh_retry or (auto_fresh_retry and is_failed):
             summary = _decode_checkpoint_summary(job)
             reserved_fresh = reserve_fresh_retry_turn(
                 self.store,
@@ -553,6 +563,7 @@ class Engine:
                 job,
                 next_nodes=summary.next_nodes if summary is not None else (),
                 session_name=session_name,
+                only_if_needed=not allow_fresh_retry,
             )
         try:
             transition = self.store.transition_desired_state(
@@ -581,15 +592,24 @@ class Engine:
         job_id: UUID,
         *,
         allow_fresh_retry: bool = False,
+        auto_fresh_retry: bool = False,
         session_name: str | None = None,
     ) -> JobStatus:
-        """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`."""
+        """Mark a paused or failed job active again, clear `last_error`, and emit `job_resumed`.
+
+        `allow_fresh_retry` demands a fresh retry of a stopped first turn and raises if its
+        session can still be continued. `auto_fresh_retry` does so only for a failed job whose
+        stopped session has no conversation left to continue, and otherwise resumes normally.
+        """
         if session_name is not None and not allow_fresh_retry:
             raise JobStateError("--session requires allow_fresh_retry=True")
         try:
             with self.store.job_lock(job_id, retry_attempts=1):
                 return self._resume_locked(
-                    job_id, allow_fresh_retry=allow_fresh_retry, session_name=session_name
+                    job_id,
+                    allow_fresh_retry=allow_fresh_retry,
+                    auto_fresh_retry=auto_fresh_retry,
+                    session_name=session_name,
                 )
         except JobBusyError:
             current = self.store.get_job(job_id)

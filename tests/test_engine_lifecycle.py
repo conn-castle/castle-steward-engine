@@ -9,10 +9,12 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Any
+from unittest.mock import Mock
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
 from pydantic import create_model
+from starlette.testclient import TestClient
 
 from castle_steward_engine import (
     AgentLayerError,
@@ -20,6 +22,8 @@ from castle_steward_engine import (
     EngineError,
     JobStateError,
     NoProviderConversationError,
+    ServeSettings,
+    Supervisor,
     TurnFailedError,
 )
 from castle_steward_engine.agent_layer.client import EXIT_RESERVATION_EXPIRED, DispatchResult
@@ -30,6 +34,7 @@ from castle_steward_engine.sdk.events import CostKind, TurnUsage
 from castle_steward_engine.sdk.graph import END, Graph
 from castle_steward_engine.sdk.roles import Turn
 from castle_steward_engine.sdk.workflow import Workflow
+from castle_steward_engine.serve import create_app
 from castle_steward_engine.status import TurnStatus
 from castle_steward_engine.store import TurnRecord
 from castle_steward_engine.testing import (
@@ -502,7 +507,7 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         assert len(cont_al.cancelled) == 1
         assert engine.store.get_session(job_id, "lead") == lead
         assert engine.inspect(job_id).phase == "failed"
-        engine.resume(job_id)
+        engine.resume(job_id, auto_fresh_retry=True)
         assert engine.run(job_id).phase == "completed"
         assert cont_al.calls[1].is_continue is True
 
@@ -523,6 +528,9 @@ def test_confirmed_fresh_retry_recovers_exit_87_once_and_keeps_safety_guards(
         shared = engine.store.get_session(job_id, "s1")
         with pytest.raises(JobStateError, match="already has earlier turns"):
             engine.resume(job_id, allow_fresh_retry=True)
+        shared_al._sessions.clear()  # The provider conversation is gone.
+        with pytest.raises(JobStateError, match="already has earlier turns"):
+            engine.resume(job_id, auto_fresh_retry=True)
         assert engine.store.get_session(job_id, "s1") == shared
         assert engine.inspect(job_id).phase == "failed"
 
@@ -571,6 +579,8 @@ def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_pa
             conn.exec_driver_sql(_FORGET_FAILED_INVOCATION)
         with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
             engine.resume(job_id, allow_fresh_retry=True)
+        with pytest.raises(JobStateError, match=r"multiple failed.*worker:a, worker:b"):
+            engine.resume(job_id, auto_fresh_retry=True)
         assert handles() == original
 
         # Even if one stopped branch is a later turn, legacy ambiguity still fails closed instead
@@ -615,6 +625,45 @@ def test_fresh_retry_in_fan_out_replaces_only_the_recorded_failing_branch(tmp_pa
         done = engine.run(job_id)
         assert done.phase == "completed" and done.state is not None
         assert done.state["results"] in (["a", "b"], ["b", "a"])
+
+
+def test_http_resume_recovers_exit_87_first_turn(tmp_path: Path) -> None:
+    workflows = {"single": _make_single_agent_workflow(tmp_path)}
+    fake_al = FakeAgentLayer(
+        workflows,
+        lambda ctx: (
+            _unknown_acceptance("auth") if ctx.active_turn.attempt == 1 else _submit_choice(ctx)
+        ),
+    )
+    with Supervisor(
+        tmp_path / "state",
+        max_runners=1,
+        poll_interval_seconds=60,
+        agent_layer=fake_al,
+        workflows=workflows,
+        spawner=lambda _job_id: Mock(poll=lambda: None),
+    ) as sup:
+        client = TestClient(
+            create_app(sup, settings=ServeSettings()), base_url="http://127.0.0.1:8420"
+        )
+        job_id = sup.engine.start("single", {}).job_id
+        with pytest.raises(TurnFailedError):
+            sup.engine.run(job_id)
+        url, headers = f"/api/jobs/{job_id}/resume", {"content-type": "application/json"}
+
+        [(invocation_id, outcome)] = fake_al._outcomes.items()
+        fake_al._outcomes[invocation_id] = outcome.model_copy(
+            update={"termination_confirmed": False}
+        )
+        rejected = client.post(url, headers=headers)
+        assert rejected.status_code == 409
+        assert "has not confirmed termination" in rejected.json()["message"]
+        assert sup.inspect(job_id).phase == "failed"
+
+        fake_al._outcomes[invocation_id] = outcome
+        assert client.post(url, headers=headers).json()["phase"] == "queued"
+        assert sup.engine.run(job_id).phase == "completed"
+        assert [call.is_continue for call in fake_al.calls] == [False, False]
 
 
 def test_fresh_retry_edge_guards_rollback_and_expired_reservation(
