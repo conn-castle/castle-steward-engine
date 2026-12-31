@@ -180,17 +180,15 @@ def test_http_api_security(tmp_path: Path, sup: Supervisor) -> None:
 def test_corrupt_wait_is_server_error(sup: Supervisor) -> None:
     # Corrupted persisted wait JSON must surface as 500 (server fault), never 422.
     jid = sup.engine.start("demo", {"name": "corrupt"}).job_id
-    sup.engine.run(jid)
+    wait_id = sup.engine.run(jid).pending_waits[0].wait_id
     with sup.store.db_engine.begin() as conn:
-        conn.exec_driver_sql(
-            "UPDATE waits SET wait_id = 'w-bad', wait_json = ?", ('{"type": "removed_wait"}',)
-        )
+        conn.exec_driver_sql("UPDATE waits SET wait_json = ?", ('{"type": "removed_wait"}',))
     app = create_app(sup, settings=ServeSettings())
     with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         assert client.get("/api/waits").status_code == 500
         assert client.get(f"/api/jobs/{jid}").status_code == 500
         body = {"value": {"answers": [{"text": "x"}]}}
-        assert client.post(f"/api/jobs/{jid}/waits/w-bad/reply", json=body).status_code == 500
+        assert client.post(f"/api/jobs/{jid}/waits/{wait_id}/reply", json=body).status_code == 500
 
 
 def test_http_lifecycle_and_sse_replay(tmp_path: Path) -> None:
@@ -1002,6 +1000,7 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
         assert set(spawned) == {open_j, other_ver}
 
         question = waits.QuestionsWait(questions=(waits.Question(prompt="Q?"),))
+        reply = waits.QuestionsReply(answers=(waits.Answer(text="ok"),))
         for waits_spec, live_ids, has_turn, expected in (
             ([], None, False, True),
             ([("w0", True), ("w1", False)], ["w1"], False, False),
@@ -1016,7 +1015,6 @@ def test_supervisor_other_version_spawning_and_isolation(tmp_path: Path) -> None
                     job_id=jid, wait_id=wid, node="ask", task_id="t", ordinal=idx, wait=question
                 )
                 if answered:
-                    reply = waits.QuestionsReply(answers=(waits.Answer(text="ok"),))
                     sup.store.record_reply(jid, wid, reply)
             if live_ids is not None:
                 sup.store.save_checkpoint_summary(jid, CheckpointSummary(live_wait_ids=live_ids))
@@ -1330,29 +1328,17 @@ def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
             summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
         )
     batch.entry("spawn").edge("spawn", END)
-    demo: Graph[_DemoState] = Graph()
-    demo.step("work", lambda s, _j: {"answer": s.input.name}).entry("work").edge("work", END)
     workflows = {
         "batch": Workflow("batch", DemoInput, DemoState, batch),
-        "demo": Workflow(
-            "demo",
-            _DemoInput,
-            _DemoState,
-            demo,
-            label=lambda i: JobLabel(group="grp", title=i.name),
-        ),
+        "demo": _wait_workflow(),
     }
     sup = _sup(tmp_path, workflows=workflows, installed_version="1.0.0")
     try:
         orig_create = sup.store.create_jobs
-        fail_next = True
 
         def crash_once(jobs: Sequence[Any]) -> None:
-            nonlocal fail_next
             orig_create(jobs)
-            if fail_next:
-                fail_next = False
-                raise SimulatedCrash
+            raise SimulatedCrash
 
         parent = sup.engine.start("batch", {"items": ["x", "y"]}).job_id
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
@@ -1369,16 +1355,15 @@ def test_child_batches_reject_inconsistent_replays_and_only_jobs_nodes_block(
         sup.engine.resume(parent)
         done = sup.engine.run(parent)
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
-        assert sorted(c.title or "" for c in children) == names
+        children.sort(key=lambda c: c.title or "")
+        assert [c.title for c in children] == names
         assert all(c.phase == Phase.QUEUED for c in children)
         assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
         if blocking:
             assert done.phase == Phase.QUEUED
             return
         assert done.phase == Phase.COMPLETED and done.state is not None
-        assert {c.title: str(c.job_id) for c in children} == dict(
-            zip(names, cast(list[str], done.state["results"]), strict=True)
-        )
+        assert done.state["results"] == [str(c.job_id) for c in children]
         steps = [e for e in sup.engine.events(parent) if isinstance(e, StepEvent)]
         assert steps[-1].summary == NodeSummary(summary="2 spawned")
     finally:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -155,7 +155,8 @@ class JobInfo(StartInfo):
     artifacts_dir: Path
     target: TargetClaim = field(repr=False, compare=False)
     _control: ExecutionControl = field(repr=False, compare=False)
-    _events: Callable[[Collection[str]], tuple[RunEvent, ...]] = field(repr=False, compare=False)
+    # Read recorded events in sequence order, optionally filtered by event type.
+    events: Callable[[*tuple[str, ...]], tuple[RunEvent, ...]] = field(repr=False, compare=False)
     # Original start time of the serialized step, including on replay.
     step_started_at: datetime | None = field(default=None, kw_only=True)
 
@@ -171,7 +172,3 @@ class JobInfo(StartInfo):
         details: Mapping[str, JsonValue] | None = None,
     ) -> None:
         self._control.warn(code, message, provider=provider, details=details)
-
-    def events(self, *types: str) -> tuple[RunEvent, ...]:
-        """Return the job's recorded events in order, limited to `types` when given."""
-        return self._events(types)

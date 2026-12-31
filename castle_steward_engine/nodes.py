@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -46,7 +46,7 @@ from castle_steward_engine.sdk.graph import (
     StepNode,
     WaitNode,
 )
-from castle_steward_engine.sdk.job import ChildResult, JobInfo
+from castle_steward_engine.sdk.job import ChildJob, ChildResult, JobInfo
 from castle_steward_engine.sdk.providers import QuotaSnapshot
 from castle_steward_engine.sdk.retry import _current_control
 from castle_steward_engine.sdk.roles import (
@@ -151,7 +151,7 @@ def _job_info(runtime: Runtime[RunContext], node: str) -> JobInfo:
         artifacts_dir=context.artifacts_dir,
         target=_StoreTargetClaim(context),
         _control=services,
-        _events=services.events,
+        events=services.events,
     )
 
 
@@ -206,10 +206,34 @@ class _NodeServices:
             details=details,
         )
 
-    def events(self, types: Collection[str]) -> tuple[RunEvent, ...]:
+    def events(self, *types: str) -> tuple[RunEvent, ...]:
         context = self._runtime.context
         rows = context.store.list_job_events(context.job_id, types=types or None)
         return tuple(parse_run_event(row.payload_json) for row in rows)
+
+    def create_children(self, jobs: Sequence[ChildJob], *, blocking: bool) -> list[JobRecord]:
+        """Create one atomic batch per task. Replays must supply the same ordered jobs."""
+        context = self._runtime.context
+        assert self._runtime.execution_info is not None
+        task_id = self._runtime.execution_info.task_id
+        records = _build_child_records(context, task_id, jobs, blocking=blocking)
+        ids = tuple(record.job_id for record in records)
+        # Committed batches are contiguous. Probe one past the end for shorter replays.
+        next_id = uuid5(context.job_id, f"{task_id}:{len(records)}")
+        existing = context.store.get_jobs_by_ids((*ids, next_id))
+        if existing:
+            if existing.keys() != set(ids) or any(
+                (prev := existing[rec.job_id]).workflow != rec.workflow
+                or prev.input_json != rec.input_json
+                for rec in records
+            ):
+                raise EngineError(
+                    f"Inconsistent child jobs on replay for node {self._node!r} task {task_id!r}"
+                )
+            return [existing[job_id] for job_id in ids]
+        if records:
+            context.store.create_jobs(records)
+        return records
 
 
 def _missing_outcome_nudge(expects_tool: str | None) -> str:
@@ -741,37 +765,22 @@ def _child_result(child: JobRecord) -> ChildResult:
     )
 
 
-def _create_children(
-    context: RunContext, node: JobsNode | SpawnNode, state: Any, task_id: str
+def _build_child_records(
+    context: RunContext,
+    task_id: str,
+    specs: Sequence[ChildJob],
+    *,
+    blocking: bool,
 ) -> list[JobRecord]:
-    """Create one atomic batch of children per task. A replay must ask for the same batch."""
-    blocking = isinstance(node, JobsNode)
-    children: list[JobRecord] = []
-    for index, spec in enumerate(node.ask(state)):
-        child = context.new_job(
-            uuid5(context.job_id, f"{task_id}:{index}"), spec.workflow, spec.input
-        )
+    records: list[JobRecord] = []
+    for index, spec in enumerate(specs):
+        job_id = uuid5(context.job_id, f"{task_id}:{index}")
+        child = context.new_job(job_id, spec.workflow, spec.input)
         child.parent_job_id = context.job_id
-        # Only blocking children record the task, because it makes the parent wait for them.
         child.parent_task_id = task_id if blocking else None
         child.child_index = index if blocking else None
-        children.append(child)
-    # Committed batches are contiguous. Probe one past the end for shorter replays.
-    next_id = uuid5(context.job_id, f"{task_id}:{len(children)}")
-    existing = context.store.get_jobs_by_ids((*(child.job_id for child in children), next_id))
-    if not existing:
-        if children:
-            context.store.create_jobs(children)
-        return children
-    if len(existing) != len(children) or any(
-        (prev := existing[child.job_id]).workflow != child.workflow
-        or prev.input_json != child.input_json
-        for child in children
-    ):
-        raise EngineError(
-            f"Inconsistent child jobs on replay for node {node.name!r} task {task_id!r}"
-        )
-    return [existing[child.job_id] for child in children]
+        records.append(child)
+    return records
 
 
 def make_jobs_runner(
@@ -780,9 +789,10 @@ def make_jobs_runner(
     def _run(state: Any, runtime: Runtime[RunContext]) -> dict[str, Any]:
         _raise_if_draining(runtime)
         context = runtime.context
-        assert runtime.execution_info is not None
+        services = _NodeServices(runtime, node.name)
+        blocking = isinstance(node, JobsNode)
         try:
-            children = _create_children(context, node, state, runtime.execution_info.task_id)
+            children = services.create_children(node.ask(state), blocking=blocking)
         except Exception as exc:
             # Attribute the failure to this node; a successful batch starts it below.
             try:
@@ -790,14 +800,12 @@ def make_jobs_runner(
             except Exception as emit_exc:
                 exc.add_note(f"Failed to append StepEvent: {emit_exc}")
             raise
-        results: tuple[Any, ...]
-        if isinstance(node, JobsNode):
-            if any(child.ended_at is None for child in children):
-                raise GraphDrained(DrainReason.QUEUED)
-            results = tuple(_child_result(child) for child in children)
-        else:
-            results = tuple(child.job_id for child in children)
+        if blocking and any(child.ended_at is None for child in children):
+            raise GraphDrained(DrainReason.QUEUED)
         context.emit(StepEvent, type="step_started", node=node.name)
+        results: tuple[Any, ...] = tuple(
+            _child_result(child) if blocking else child.job_id for child in children
+        )
         raw_update = node.then(state, results) if node.then is not None else {}
         update = _validate_state_update(node.name, validators, raw_update)
         summary = _node_summary(context, node.name, node.summary, state, results)

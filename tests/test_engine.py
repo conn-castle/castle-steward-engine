@@ -28,7 +28,7 @@ from pydantic import (
     model_validator,
 )
 
-from castle_steward_coding.history import answered_agent_questions
+from castle_steward_coding.history import answered_agent_questions, failed_agents_since_resume
 from castle_steward_engine import (
     AgentLayerError,
     Engine,
@@ -1749,8 +1749,8 @@ def test_other_version_job_ownership_gate_summary_and_tolerant_reply(tmp_path: P
         v2.reply(jid, wait_id, {"answers": [{"text": "go"}]})
         with v2.store.db_engine.begin() as conn:
             conn.exec_driver_sql(
-                "UPDATE waits SET reply_json = ?",
-                ('{"type":"questions","answers":[{"text":"go","future_a":1}],"future":1}',),
+                "UPDATE waits SET reply_json = "
+                "json_set(reply_json, '$.future', 1, '$.answers[0].future_a', 1)"
             )
         assert v2.inspect(jid).phase == "queued"
 
@@ -2060,6 +2060,27 @@ def test_wait_gatekeeper_revises_bypasses_code_review_and_isolates_counters(
         assert eng.inspect(jid).phase == "failed"
 
 
+def test_failed_agents_since_resume(tmp_path: Path) -> None:
+    seen: list[JobInfo] = []
+    with _job(tmp_path, _make_workflow(seen.append, tmp_path), _submit_demo) as (eng, jid, _):
+        assert eng.run(jid).phase == "waiting"
+        (job,) = seen
+        assert job.events() == tuple(eng.events(jid))
+        assert not failed_agents_since_resume(job, "work")  # Successful submissions.
+        turn = {"node": "work", "turn_index": 0, "attempt": 1}
+        for agent, status in (("claude", "failed"), ("muse", "cancelled")):
+            session = {"session_name": agent, "turn_key": agent, "agent": {"agent": agent}}
+            eng.store.append_event(
+                jid, events.TurnCompletedEvent, status=status, outcome=status, **session, **turn
+            )
+        assert failed_agents_since_resume(job, "work") == {"claude", "muse"}
+        assert not failed_agents_since_resume(job, "decide")
+        eng.pause(jid)
+        eng.resume(jid)
+        assert [e.type for e in job.events("job_resumed")] == ["job_resumed"]
+        assert not failed_agents_since_resume(job, "work")
+
+
 def test_answered_agent_questions(tmp_path: Path) -> None:
     seen: list[Any] = []
     wf = _make_workflow(lambda i: seen.append(answered_agent_questions(i)), tmp_path)
@@ -2078,7 +2099,29 @@ def test_answered_agent_questions(tmp_path: Path) -> None:
 
     yes = {"answers": [{"choice": "yes"}]}
     with _job(tmp_path / "st", wf, handler, {"items": ["a"], "loops": 2}) as (eng, jid, _):
-        for reply in ({"answers": [{"text": "x"}]}, {"approved": True}, yes, yes):
+        first = eng.run(jid).pending_waits[0]
+        # Reopen a withdrawn question last, then answer the questions in reverse order.
+        session = eng.store.get_session(jid, "lead")
+        open_wait = partial(
+            eng.store.record_wait, job_id=jid, node="work", ordinal=0, agent_session=session
+        )
+        open_wait(wait_id="again", task_id="old", wait=_q_wait("withdrawn"))
+        assert eng.store.delete_unanswered_wait(jid, "again")
+        for name in ("unanswered", "second", "again"):
+            open_wait(wait_id=name, task_id=name, wait=_q_wait(name))
+        for name in ("again", "second", first.wait_id):
+            eng.reply(jid, name, {"answers": [{"text": name}]})
+        with eng.store.db_engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE events SET payload_json = json_set(payload_json, '$.reply.future', 1) "
+                "WHERE type = 'reply_recorded'"
+            )
+        for reply in ({"approved": True}, yes, yes):
             eng.reply(jid, eng.run(jid).pending_waits[0].wait_id, reply)
         assert eng.run(jid).phase == "completed"
-    assert not seen[0] and [(a.node, a.reply.answers[0].text) for a in seen[1]] == [("decide", "x")]
+    assert not seen[0]
+    assert [(a.node, a.wait.questions[0].prompt, a.reply.answers[0].text) for a in seen[1]] == [
+        ("decide", "Keep?", first.wait_id),
+        ("work", "second", "second"),
+        ("work", "again", "again"),
+    ]

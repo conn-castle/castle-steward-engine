@@ -1241,20 +1241,17 @@ class Store:
             )
             if not inserted.rowcount:
                 return
+            fields = {"wait_id": wait_id, "node": node, "wait": wait}
             if agent_session is None:
-                self._add_event(
-                    session, job_id, WaitOpenedEvent, wait_id=wait_id, node=node, wait=wait
-                )
+                self._add_event(session, job_id, WaitOpenedEvent, **fields)
             else:
                 self._add_event(
                     session,
                     job_id,
                     AgentWaitOpenedEvent,
-                    wait_id=wait_id,
-                    node=node,
                     session_name=agent_session.session_name,
                     agent=agent_session.agent,
-                    wait=wait,
+                    **fields,
                 )
             session.commit()
 
@@ -1302,13 +1299,21 @@ class Store:
             if job is None:
                 raise JobNotFoundError(f"Unknown job: {job_id}")
             validate_job_replyable(job)
-            wait = session.get(WaitRecord, (job_id, wait_id))
-            if wait is None or wait.answered_at is not None:
+            result = session.exec(
+                update(WaitRecord)
+                .where(
+                    col(WaitRecord.job_id) == job_id,
+                    col(WaitRecord.wait_id) == wait_id,
+                    col(WaitRecord.answered_at).is_(None),
+                )
+                .values(reply_json=reply.model_dump_json(), answered_at=utc_now())
+                .returning(col(WaitRecord.node))
+            )
+            node = result.scalar_one_or_none()
+            if node is None:
                 return False
-            wait.reply_json = reply.model_dump_json()
-            wait.answered_at = utc_now()
             self._add_event(
-                session, job_id, ReplyRecordedEvent, wait_id=wait_id, node=wait.node, reply=reply
+                session, job_id, ReplyRecordedEvent, wait_id=wait_id, node=node, reply=reply
             )
             session.commit()
             return True

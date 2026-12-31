@@ -379,22 +379,22 @@ def test_store_lists_jobs_and_sequences_events(tmp_path: Path) -> None:
             (j1, "w1", "repo-a")
         ]
 
-        e1 = store.append_event(j1, JobEvent, type="job_started")
+        (e1,) = store.list_job_events(j1, types=("wait_opened",))
         e2 = store.append_event(j2, JobEvent, type="job_completed")
         e3 = store.append_event(j1, JobEvent, type="job_waiting")
-        assert (e1.seq, e2.seq, e3.seq) == (3, 2, 4)
-        assert [row.seq for row in store.list_job_events(j1, after_seq=3)] == [4]
-        assert store.latest_event_id() == 6
-        assert [(row.id, row.job_id, row.seq) for row in store.list_events_after(after_id=4)] == [
-            (5, j2, 2),
-            (6, j1, 4),
+        assert (e1.seq, e2.seq, e3.seq) == (2, 2, 3)
+        assert [row.seq for row in store.list_job_events(j1, after_seq=2)] == [3]
+        assert store.latest_event_id() == 5
+        assert [(row.id, row.job_id, row.seq) for row in store.list_events_after(after_id=3)] == [
+            (4, j2, 2),
+            (5, j1, 3),
         ]
         assert store.event_payloads_for_jobs([], types=("job_started",)) == {}
         assert store.event_payloads_for_jobs([j1], types=()) == {}
         grouped = store.event_payloads_for_jobs(
-            [j1, *(uuid4() for _ in range(1000)), j2, j1], types=("job_started", "job_waiting")
+            [j1, *(uuid4() for _ in range(1000)), j2, j1], types=("wait_opened", "job_waiting")
         )
-        assert [parse_run_event(raw).seq for raw in grouped[j1]] == [3, 4]
+        assert [parse_run_event(raw).seq for raw in grouped[j1]] == [2, 3]
         assert j2 not in grouped
     finally:
         store.close()
@@ -406,30 +406,28 @@ def test_waits_and_replies_are_recorded_only_with_their_events(tmp_path: Path) -
     with closing(Store(tmp_path)) as store:
         jid = add_job(store)
 
-        def execute(sql: str) -> None:
-            with store.db_engine.begin() as conn:
-                conn.exec_driver_sql(sql)
+        def open_wait(name: str) -> None:
+            store.record_wait(
+                job_id=jid, wait_id=name, node="ask", task_id=name, ordinal=0, wait=wait
+            )
 
-        for write, saved in (
-            (
-                lambda: store.record_wait(
-                    job_id=jid, wait_id="w", node="ask", task_id="t", ordinal=0, wait=wait
-                ),
-                lambda: store.list_waits(jid),
-            ),
-            (lambda: store.record_reply(jid, "w", reply), lambda: store.get_replies(jid, ["w"])),
-        ):
-            execute(
+        open_wait("w")
+        open_wait("w")
+        with store.db_engine.begin() as conn:
+            conn.exec_driver_sql(
                 "CREATE TRIGGER full BEFORE INSERT ON events "
                 "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
             )
-            with pytest.raises(sa.exc.IntegrityError, match="disk full"):
-                write()
-            assert not saved()
-            execute("DROP TRIGGER full")
-            write()
-            write()  # Already recorded, so it adds no second event.
-            assert saved()
+        with pytest.raises(sa.exc.IntegrityError, match="disk full"):
+            open_wait("other")
+        with pytest.raises(sa.exc.IntegrityError, match="disk full"):
+            store.record_reply(jid, "w", reply)
+        assert [w.wait_id for w in store.list_unanswered_waits(jid)] == ["w"]
+        with store.db_engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER full")
+        assert store.record_reply(jid, "w", reply)
+        assert not store.record_reply(jid, "w", reply)
+        assert store.get_replies(jid, ["w"]) == {"w": reply.model_dump_json()}
         recorded = [row.type for row in store.list_job_events(jid)]
         assert recorded == ["job_created", "wait_opened", "reply_recorded"]
 

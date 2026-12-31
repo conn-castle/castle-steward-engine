@@ -39,12 +39,11 @@ def test_role_and_graph_validation() -> None:
     with pytest.raises(ValueError, match="fan-out target"):
         g_fo.validate()
 
-    for add_jobs in (
-        lambda g: g.jobs("dst", ask=lambda _s: [], then=lambda _s, _r: {}),
-        lambda g: g.spawn("dst", ask=lambda _s: []),
+    for g_jobs in (
+        Graph[DemoState]().jobs("dst", ask=lambda _s: [], then=lambda _s, _r: {}),
+        Graph[DemoState]().spawn("dst", ask=lambda _s: []),
     ):
-        g_jobs: Graph[DemoState] = Graph()
-        add_jobs(g_jobs.step("src", lambda _s, _j: {}))
+        g_jobs.step("src", lambda _s, _j: {})
         g_jobs.entry("src").fan_out("src", "dst", WorkItem, lambda _s: []).edge("dst", END)
         with pytest.raises(ValueError, match="Jobs node 'dst' cannot be a fan-out target"):
             g_jobs.validate()
