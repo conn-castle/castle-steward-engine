@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -17,6 +16,7 @@ from langgraph.types import Interrupt, interrupt
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from castle_steward_engine.agent_layer import AgentLayerClient
+from castle_steward_engine.agent_layer.workspace import agent_layer_lock
 from castle_steward_engine.errors import (
     EngineError,
     ErrorKind,
@@ -24,7 +24,7 @@ from castle_steward_engine.errors import (
     TurnFailedError,
     TurnTerminalStatus,
 )
-from castle_steward_engine.fsutil import atomic_write_text, hold_flock
+from castle_steward_engine.fsutil import atomic_write_text
 from castle_steward_engine.mcp_server import (
     INVALID_OUTCOME_FILENAME,
     MISSING_OUTCOME_FILENAME,
@@ -49,7 +49,7 @@ from castle_steward_engine.sdk.job import (
     JobInfo,
     StartInfo,
 )
-from castle_steward_engine.sdk.providers import AgentLayerInspect, DispatchOptions, QuotaSnapshot
+from castle_steward_engine.sdk.providers import AgentDiscovery, AgentLayerInspect, QuotaSnapshot
 from castle_steward_engine.sdk.retry import _current_job
 from castle_steward_engine.sdk.roles import (
     CHECK_DONE_TOOL_NAME,
@@ -73,22 +73,17 @@ from castle_steward_engine.status import DesiredState, DrainReason, parse_checkp
 from castle_steward_engine.store import JobRecord, SessionRecord
 from castle_steward_engine.turns import (
     ExecutedTurn,
-    QuotaWarningState,
     RunContext,
     emit_turn_completed,
     execute_turn,
     expected_turn_outcome,
     make_turn_key,
     mark_turn_failed,
-    primary_checkout,
     require_session,
-    sign_in_guidance,
 )
 
 logger = logging.getLogger(__name__)
 _STEP_KEY = TypeAdapter(NonBlankStr)
-_AGENT_LAYER_LOCK_SECONDS = 30.0  # Agent Layer's writers wait this long for `sync.lock`.
-_SIGN_IN_STATUSES = ("credentials_unavailable", "login_expired")
 
 
 def _emit_job_warning(
@@ -116,54 +111,6 @@ def _emit_job_warning(
         provider or "-",
         message,
     )
-
-
-def _emit_quota_warnings(
-    context: RunContext, job: JobInfo, workdir: Path | None, snapshot: QuotaSnapshot
-) -> None:
-    target_dir = workdir or context.default_workdir
-    needs_sign_in = any(r.status in _SIGN_IN_STATUSES for r in snapshot.by_agent.values())
-    # Run Git before taking the lock so parallel nodes do not wait on it.
-    sign_in_dir = primary_checkout(target_dir) if target_dir and needs_sign_in else target_dir
-    with context.quota_warning_lock:
-        states = context.quota_warning_states
-        for agent, reading in sorted(snapshot.by_agent.items()):
-            state: QuotaWarningState
-            if reading.status is not None and reading.status != "ok":
-                state = ("unavailable", reading.status, reading.reason)
-            else:
-                state = ("blocked",) if reading.blocked else ("ok",)
-            if states.get(agent) == state:
-                continue
-
-            if state[0] == "unavailable":
-                _, status, reason = state
-                reason_suffix = f" ({reason})" if reason else ""
-                if status in _SIGN_IN_STATUSES:
-                    hint = f" — {sign_in_guidance(agent, sign_in_dir)}"
-                else:
-                    hint = ""
-                job.warn(
-                    code="quota_unavailable",
-                    message=f"{agent} quota {status}{reason_suffix}{hint}",
-                    provider=agent,
-                    details={
-                        "status": status,
-                        **({"reason": reason} if reason else {}),
-                        **({"workdir": str(target_dir)} if target_dir is not None else {}),
-                    },
-                )
-            elif state[0] == "blocked":
-                job.warn(
-                    code="quota_blocked",
-                    message=(
-                        f"{agent} subscription quota reports blocked "
-                        "(model-specific overrides may still be eligible)"
-                    ),
-                    provider=agent,
-                    details={"blocked": True},
-                )
-            states[agent] = state
 
 
 def _node_summary(
@@ -202,28 +149,6 @@ def _job_info(runtime: Runtime[RunContext], node: str) -> _JobInfo:
     return _JobInfo(context.job_id, context.artifacts_dir, runtime, node)
 
 
-@contextlib.contextmanager
-def _agent_layer_lock(
-    workdir: Path, check_stop: Callable[[], None], *, inspect: bool = False
-) -> Iterator[None]:
-    """Queue syncs here so jobs can stop before `al sync` starts its own wait."""
-    config = primary_checkout(workdir) / ".agent-layer"
-    with contextlib.ExitStack() as locks:
-        # If locking fails, run `al` anyway: it uses the same files and reports any problem.
-        with contextlib.suppress(OSError):
-            locks.enter_context(hold_flock(config, check_stop, shared=inspect))
-            if inspect:
-                # `al inspect` never waits. Exclude other writers such as `al dispatch`.
-                lock = hold_flock(
-                    config / "sync.lock",
-                    check_stop,
-                    shared=True,
-                    timeout=_AGENT_LAYER_LOCK_SECONDS,
-                )
-                locks.enter_context(lock)
-        yield
-
-
 @dataclass(frozen=True)
 class AdmissionInfo(StartInfo):
     """`StartInfo` for `Engine.start()`, where no job exists yet to pause or stop."""
@@ -231,11 +156,11 @@ class AdmissionInfo(StartInfo):
     _agent_layer: AgentLayerClient = field(repr=False, compare=False)
 
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with _agent_layer_lock(workdir, lambda: None, inspect=True):
+        with agent_layer_lock(workdir, lambda: None, inspect=True):
             return self._agent_layer.inspect_config(workdir)
 
-    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
-        return self._agent_layer.options(workdir)
+    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery:
+        return self._agent_layer.discover(workdir)
 
 
 @dataclass(frozen=True)
@@ -244,15 +169,18 @@ class _JobInfo(JobInfo):
     _node: str = field(repr=False, compare=False)
 
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect:
-        with _agent_layer_lock(workdir, self.check_stop, inspect=True):
+        with agent_layer_lock(workdir, self.check_stop, inspect=True):
             return self._runtime.context.agent_layer.inspect_config(workdir)
 
-    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions:
-        return self._runtime.context.agent_layer.options(workdir)
+    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery:
+        return self._runtime.context.agent_layer.discover(workdir)
 
     def agent_quota(self, workdir: Path | None = None) -> QuotaSnapshot:
-        snapshot = self._runtime.context.agent_layer.quota(workdir)
-        _emit_quota_warnings(self._runtime.context, self, workdir, snapshot)
+        context = self._runtime.context
+        snapshot = context.agent_layer.quota(workdir)
+        context.quota_warnings.emit(
+            snapshot, self, workdir or context.default_workdir, context.job_warnings()
+        )
         return snapshot
 
     def check_stop(self) -> None:
@@ -282,7 +210,7 @@ class _JobInfo(JobInfo):
         return self._runtime.context.store.claimed_target_path(self.job_id)
 
     def sync_worktree_if_unsynced(self, workdir: Path) -> None:
-        with _agent_layer_lock(workdir, self.check_stop):
+        with agent_layer_lock(workdir, self.check_stop):
             self._runtime.context.agent_layer.sync_if_unsynced(workdir)
 
     def failed_agents_since_resume(self, node: str) -> frozenset[str]:

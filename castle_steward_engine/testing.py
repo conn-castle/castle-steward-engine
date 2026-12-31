@@ -18,13 +18,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from castle_steward_engine.agent_layer import (
+from castle_steward_engine.agent_layer.client import (
     _COMMAND_TIMEOUT_SECONDS,
     TERMINAL_DISPATCH_STATES,
     DispatchOutput,
     DispatchResult,
     OutputArtifact,
     WaitCondition,
+)
+from castle_steward_engine.agent_layer.wire import (
+    CapabilityOption,
+    DispatchAgentOption,
+    DispatchOptions,
+    FieldOption,
 )
 from castle_steward_engine.errors import (
     AgentLayerError,
@@ -39,14 +45,11 @@ from castle_steward_engine.mcp_server import (
 )
 from castle_steward_engine.sdk.events import TurnUsage
 from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
     AgentLayerInspect,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
-    CapabilityOption,
-    DispatchAgentOption,
-    DispatchOptions,
-    FieldOption,
     QuotaSnapshot,
     ReadinessOption,
     SandboxMode,
@@ -160,16 +163,26 @@ def fake_options(
     *,
     approvals_mode: str | None = "yolo",
     codex_trust: ReadinessOption | None = None,
-) -> DispatchOptions:
+) -> AgentDiscovery:
     """Build discovery data from routing fixtures."""
-    return DispatchOptions(
+    return AgentDiscovery(
         approvals_mode=approvals_mode,
+        agents=agents,
+        linked_worktree_trust={"codex": codex_trust} if codex_trust else {},
+    )
+
+
+def _dispatch_options(discovery: AgentDiscovery) -> DispatchOptions:
+    """Render fixture discovery as the CLI payload that the real client parses."""
+    trust = discovery.linked_worktree_trust
+    return DispatchOptions(
+        approvals_mode=discovery.approvals_mode,
         agents=tuple(
             DispatchAgentOption(
                 agent=a.agent,
                 available=True,
                 pricing=a.pricing,
-                linked_worktree_trust=codex_trust if a.agent == "codex" else None,
+                linked_worktree_trust=trust.get(a.agent),
                 model=FieldOption(configured=a.default_model or ""),
                 reasoning_effort=FieldOption(
                     configured=a.default_reasoning_effort or "",
@@ -178,7 +191,12 @@ def fake_options(
                 session_mcp_servers=CapabilityOption(supported=a.session_mcp),
                 session_skills=CapabilityOption(supported=a.session_skills),
             )
-            for a in agents.values()
+            for a in discovery.agents.values()
+        )
+        + tuple(
+            DispatchAgentOption(agent=name, linked_worktree_trust=readiness)
+            for name, readiness in trust.items()
+            if name not in discovery.agents
         ),
     )
 
@@ -255,8 +273,11 @@ class FakeAgentLayer:
             raise AssertionError("Configure an inspection report with inspect=")
         return self._inspect(workdir) if callable(self._inspect) else self._inspect
 
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery:
+        return self.options(workdir).to_discovery()
+
     def options(self, workdir: Path | None = None) -> DispatchOptions:
-        return self.discovery
+        return _dispatch_options(self.discovery)
 
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         if self._quota is None:

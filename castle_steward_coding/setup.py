@@ -116,18 +116,18 @@ def checked_available_agents(
 def _checked_dispatch(
     checkout: Path, job: StartInfo, *, uses_codex: bool
 ) -> dict[str, AvailableAgent]:
-    options = job.dispatch_options(checkout)
-    mode = options.approvals_mode
+    discovery = job.agent_discovery(checkout)
+    mode = discovery.approvals_mode
     if mode != "yolo":
         raise ValueError(
             f'Preflight failed in {checkout}: approvals.mode = "{mode or "missing"}". '
             'Set mode = "yolo" under [approvals] in .agent-layer/config.toml and run al sync.'
         )
-    trust = next((a.linked_worktree_trust for a in options.agents if a.agent == "codex"), None)
+    trust = discovery.linked_worktree_trust.get("codex")
     if uses_codex and trust is not None and not trust.ready:
         details = " ".join(part for part in (trust.reason, trust.fix) if part)
         raise ValueError(f"Codex linked worktree trust required in {checkout}. {details}".rstrip())
-    return options.available_agents()
+    return discovery.agents
 
 
 def _explicit_orchestrator(state: WorkflowState, config: CodingConfig) -> AgentSpec | None:

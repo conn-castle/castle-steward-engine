@@ -1561,7 +1561,9 @@ def test_dispatch_during_drain(tmp_path: Path, dispatch_stub: Path) -> None:
             trust = dict(ready=False, reason="missing", fix="trust repo")
             assert agent["linked_worktree_trust"] == trust
             projected = al.options(tmp_path)
-            assert projected.approvals_mode == "all" and not projected.available_agents()
+            discovery = projected.to_discovery()
+            assert discovery.approvals_mode == "all" and not discovery.agents
+            assert discovery.linked_worktree_trust["codex"].model_dump() == trust
             assert projected.model_dump(mode="json") == options
             assert post("quota") == {"by_agent": {}, "by_model": {}}
             assert post("reserve")["handle"] == "h"

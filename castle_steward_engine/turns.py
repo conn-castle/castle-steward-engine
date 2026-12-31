@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
-import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property, partial
+from functools import partial
 from pathlib import Path
-from threading import Lock
-from typing import Any, Literal, NoReturn
+from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
 from pydantic import BaseModel
 
-from castle_steward_engine.agent_layer import (
-    EXIT_RESERVATION_EXPIRED,
+from castle_steward_engine.agent_layer.client import (
     AgentLayerClient,
     DispatchResult,
+    is_reservation_expired,
     resolve_turn_usage,
+)
+from castle_steward_engine.agent_layer.workspace import (
+    QuotaWarnings,
+    primary_checkout,
+    sign_in_guidance,
 )
 from castle_steward_engine.db import utc_now
 from castle_steward_engine.errors import (
@@ -68,42 +70,6 @@ def make_turn_key(task_id: str, turn_index: int) -> str:
     return f"{task_id}:{turn_index}"
 
 
-def primary_checkout(workdir: Path) -> Path:
-    """Return the primary checkout root for a linked Git worktree, else `workdir` unchanged."""
-    # These two variables would make Git list a different repository than the one at `workdir`.
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_COMMON_DIR")}
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(workdir), "worktree", "list", "--porcelain", "-z"],
-            env=env,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=10.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
-        logger.warning("Cannot resolve primary checkout for %s: %s", workdir, exc)
-        return workdir
-    if proc.returncode != 0:  # Not a Git repository, or the directory is gone.
-        return workdir
-    # Git always lists the main worktree first.
-    main, *linked = (record.split("\0") for record in proc.stdout.split("\0\0") if record)
-    primary = Path(main[0].removeprefix("worktree "))
-    current = workdir.resolve()
-    in_linked_worktree = any(
-        current.is_relative_to(Path(fields[0].removeprefix("worktree ")).resolve())
-        for fields in linked
-    )
-    # With --separate-git-dir Git lists the metadata directory, which has no `.git`.
-    is_checkout = "bare" not in main and (primary / ".git").exists()
-    return primary if in_linked_worktree and is_checkout else workdir
-
-
-def sign_in_guidance(agent: str, checkout: Path | None) -> str:
-    where = f"in {checkout}" if checkout is not None else "in this repository"
-    return f"run `al {agent}` {where} to sign in"
-
-
 def error_kind_for(exc: BaseException) -> ErrorKind:
     """Map an engine or workflow exception directly to its canonical `ErrorKind`."""
     if isinstance(exc, IncompleteWorkError):
@@ -122,11 +88,6 @@ class ExecutedTurn:
     usage: TurnUsage | None = None
 
 
-type QuotaWarningState = (
-    tuple[Literal["unavailable"], str, str | None] | tuple[Literal["blocked", "ok"]]
-)
-
-
 @dataclass(frozen=True)
 class RunContext:
     store: Store
@@ -136,23 +97,11 @@ class RunContext:
     job_id: UUID
     artifacts_dir: Path
     new_job: Callable[[UUID, str, BaseModel | dict[str, Any]], JobRecord]
-    quota_warning_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
+    quota_warnings: QuotaWarnings = field(default_factory=QuotaWarnings, repr=False, compare=False)
 
-    @cached_property
-    def quota_warning_states(self) -> dict[str, QuotaWarningState]:
-        """Seed from the latest recorded warning per provider on the first quota check."""
-        states: dict[str, QuotaWarningState] = {}
+    def job_warnings(self) -> Iterator[JobWarningEvent]:
         for row in self.store.list_job_events(self.job_id, types=("job_warning",)):
-            warning = JobWarningEvent.model_validate_json(row.payload_json)
-            if warning.provider is None:
-                continue
-            if warning.code == "quota_blocked":
-                states[warning.provider] = ("blocked",)
-            elif warning.code == "quota_unavailable":
-                status, reason = warning.details.get("status"), warning.details.get("reason")
-                if isinstance(status, str) and (reason is None or isinstance(reason, str)):
-                    states[warning.provider] = ("unavailable", status, reason)
-        return states
+            yield JobWarningEvent.model_validate_json(row.payload_json)
 
     def emit(self, event_cls: type[Any], **fields: Any) -> None:
         self.store.append_event(self.job_id, event_cls, **fields)
@@ -1038,7 +987,7 @@ def execute_turn(
     try:
         invocation = _launch_turn_invocation(context, node, turn, session, turn_record)
     except AgentLayerError as exc:
-        if newly_reserved or exc.returncode != EXIT_RESERVATION_EXPIRED:
+        if newly_reserved or not is_reservation_expired(exc):
             raise
         # An adopted reservation confirmed expired before launch never started; finalize it and
         # re-reserve once so pre-reserved retries do not stay stuck in RESERVED.

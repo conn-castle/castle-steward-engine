@@ -22,10 +22,10 @@ from pydantic import (
 )
 
 from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
     AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
-    DispatchOptions,
     QuotaSnapshot,
 )
 from castle_steward_engine.sdk.waits import NonBlankStr, QuestionsReply, QuestionsWait
@@ -108,11 +108,11 @@ class StartInfo(ABC):
     def agent_layer_inspect(self, workdir: Path) -> AgentLayerInspect: ...
 
     @abstractmethod
-    def dispatch_options(self, workdir: Path | None = None) -> DispatchOptions: ...
+    def agent_discovery(self, workdir: Path | None = None) -> AgentDiscovery: ...
 
     def available_agents(self, workdir: Path | None = None) -> dict[str, AvailableAgent]:
         """Return available agents reported by Agent Layer for `workdir`."""
-        return self.dispatch_options(workdir).available_agents()
+        return self.agent_discovery(workdir).agents
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "castle_steward_engine"
 CODING_DIR = ROOT / "castle_steward_coding"
 STDLIB = sys.stdlib_module_names | {"__future__"}
+STORAGE_AND_GRAPH = {"sqlite3", "sqlalchemy", "sqlmodel", "alembic", "langgraph"}
 
 
 def _imports(path: Path) -> list[tuple[int, str]]:
@@ -89,13 +90,7 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
 def test_mcp_server_never_imports_sqlite_or_langgraph() -> None:
     for level, mod in _imports(ENGINE_DIR / "mcp_server.py"):
         assert level == 0, f"mcp_server.py must not use relative imports (level={level})"
-        assert mod.split(".")[0] not in {
-            "sqlite3",
-            "sqlalchemy",
-            "sqlmodel",
-            "alembic",
-            "langgraph",
-        }, f"mcp_server.py imports {mod}"
+        assert mod.split(".")[0] not in STORAGE_AND_GRAPH, f"mcp_server.py imports {mod}"
 
 
 def test_store_never_imports_sqlite3() -> None:
@@ -140,6 +135,39 @@ def test_checkpointer_internals_stay_in_checkpoints_module() -> None:
                 assert path == graph_builder_path and mod == "langgraph.checkpoint.sqlite", (
                     f"{path} imports {mod}"
                 )
+
+
+def test_agent_layer_details_stay_in_agent_layer_package() -> None:
+    package = ENGINE_DIR / "agent_layer"
+    for path in sorted(ENGINE_DIR.rglob("*.py")):
+        if path.is_relative_to(package) or path == ENGINE_DIR / "testing.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+            match node:
+                case ast.Constant(value=str(value)):
+                    assert ".agent-layer" not in value, f"{path}:{node.lineno}"
+                case ast.Name(id=name) | ast.Attribute(attr=name) | ast.alias(name=name):
+                    assert not name.startswith("EXIT_"), f"{path}:{node.lineno} uses {name}"
+
+
+def test_agent_layer_never_imports_storage_or_workflow_runtime() -> None:
+    paths = sorted((ENGINE_DIR / "agent_layer").rglob("*.py"))
+    assert paths
+    forbidden = {
+        "store",
+        "db",
+        "nodes",
+        "turns",
+        "engine",
+        "graph_builder",
+        "mcp_server",
+        "sdk.graph",
+        "sdk.workflow",
+    }
+    for path in paths:
+        for _level, mod in _imports(path):
+            assert mod.partition(".")[0] not in STORAGE_AND_GRAPH, (path, mod)
+            assert mod.removeprefix("castle_steward_engine.") not in forbidden, (path, mod)
 
 
 def test_daemon_callers_route_through_supervisor_and_engine() -> None:
@@ -378,7 +406,6 @@ def test_registered_workflow_models_are_pydantic_complete_at_import() -> None:
 
 
 def test_dispatch_api_never_imports_supervisor_store_engine_or_db() -> None:
-    forbidden_top = {"sqlite3", "sqlalchemy", "sqlmodel", "alembic", "langgraph"}
     forbidden_mods = {
         "castle_steward_engine.supervisor",
         "castle_steward_engine.store",
@@ -389,5 +416,5 @@ def test_dispatch_api_never_imports_supervisor_store_engine_or_db() -> None:
     }
     for level, mod in _imports(ENGINE_DIR / "dispatch_api.py"):
         assert level == 0, f"dispatch_api.py must not use relative imports (level={level})"
-        assert mod.split(".")[0] not in forbidden_top, f"dispatch_api.py imports {mod}"
+        assert mod.split(".")[0] not in STORAGE_AND_GRAPH, f"dispatch_api.py imports {mod}"
         assert mod not in forbidden_mods, f"dispatch_api.py imports {mod}"

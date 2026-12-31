@@ -28,14 +28,13 @@ from castle_steward_engine.sdk.job import (
     StartInfo,
 )
 from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
     AgentLayerEntry,
     AgentLayerInspect,
     AgentLayerUserConfig,
     AgentPricing,
     AgentSpec,
     AvailableAgent,
-    DispatchAgentOption,
-    DispatchOptions,
     QuotaReading,
     QuotaSnapshot,
     ReadinessOption,
@@ -59,6 +58,7 @@ from castle_steward_engine.sdk.workflow import Workflow, load_workflow, load_wor
 __all__ = [
     "END",
     "ON_BUDGET_PACE_RATIO",
+    "AgentDiscovery",
     "AgentLayerEntry",
     "AgentLayerInspect",
     "AgentLayerUserConfig",
@@ -73,8 +73,6 @@ __all__ = [
     "ChildResult",
     "CostKind",
     "DetailSection",
-    "DispatchAgentOption",
-    "DispatchOptions",
     "Evaluation",
     "FanOutDescription",
     "Graph",

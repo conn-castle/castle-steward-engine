@@ -20,17 +20,17 @@ from pydantic import (
     ValidationError,
 )
 
+from castle_steward_engine.agent_layer.wire import DispatchOptions, parse_quota_snapshot
 from castle_steward_engine.errors import (
     AgentLayerError,
     NoProviderConversationError,
     WaitDetachedError,
 )
-from castle_steward_engine.quota import parse_quota_snapshot
 from castle_steward_engine.sdk.events import TurnUsage
 from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
     AgentLayerInspect,
     AgentSpec,
-    DispatchOptions,
     QuotaSnapshot,
     SandboxMode,
 )
@@ -68,6 +68,11 @@ _MAX_UNEXPECTED_WAITER_DEATHS = 10
 _UNEXPECTED_WAITER_BACKOFF_SECONDS = 0.05
 # Grace period after SIGTERM before escalating to SIGKILL on local `al dispatch wait` subprocesses.
 _DETACH_TERMINATE_GRACE_SECONDS = 1.0
+
+
+def is_reservation_expired(exc: AgentLayerError) -> bool:
+    """Whether `al` refused to launch because the reservation expired before it started."""
+    return exc.returncode == EXIT_RESERVATION_EXPIRED
 
 
 class DispatchResult(BaseModel):
@@ -115,6 +120,8 @@ class AgentLayerClient(Protocol):
     def inspect_config(self, workdir: Path) -> AgentLayerInspect: ...
 
     def options(self, workdir: Path | None = None) -> DispatchOptions: ...
+
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery: ...
 
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot: ...
 
@@ -434,6 +441,9 @@ class AgentLayer:
                 stdout=proc.stdout,
                 stderr=proc.stderr,
             ) from exc
+
+    def discover(self, workdir: Path | None = None) -> AgentDiscovery:
+        return self.options(workdir).to_discovery()
 
     def quota(self, workdir: Path | None = None) -> QuotaSnapshot:
         """Parse `al -q dispatch quota` JSON telemetry into a `QuotaSnapshot`."""

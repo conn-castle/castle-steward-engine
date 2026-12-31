@@ -19,13 +19,14 @@ from castle_steward_engine import (
     NoProviderConversationError,
     WaitDetachedError,
 )
-from castle_steward_engine.agent_layer import (
+from castle_steward_engine.agent_layer.client import (
     EXIT_QUOTA_NONE,
     EXIT_QUOTA_PARTIAL,
     resolve_turn_usage,
 )
 from castle_steward_engine.sdk.events import CostKind, TurnUsage
 from castle_steward_engine.sdk.providers import (
+    AgentPricing,
     AgentSpec,
     AvailableAgent,
     QuotaReading,
@@ -33,6 +34,7 @@ from castle_steward_engine.sdk.providers import (
     SandboxMode,
 )
 from castle_steward_engine.sdk.routing import is_usable, resolve_agent
+from castle_steward_engine.testing import FakeAgentLayer
 from tests.conftest import SPEC
 
 QUOTA_NOW = "2026-11-27T12:00:00Z"
@@ -117,7 +119,7 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
     ]
     calls = dispatch((0, "v1.14.3\n"), (0, {"agents": agents}))
     al = AgentLayer("al")
-    opts = al.options(tmp_path).available_agents()
+    opts = al.discover(tmp_path).agents
     assert calls == [
         ["al", "-q", "--version"],
         ["al", "-q", "dispatch", "options", "--no-live-models"],
@@ -139,6 +141,16 @@ def test_dispatch_options(tmp_path: Path, dispatch: Dispatch) -> None:
         resolve_agent(AgentSpec(agent="minimal", model="x"), opts)
     with pytest.raises(ValueError, match=r"muse/x.*unavailable: No rates.*choose a priced model"):
         resolve_agent(AgentSpec(agent="muse", model="x"), opts)
+
+
+def test_fake_discovery_matches_the_real_client() -> None:
+    codex = AvailableAgent(
+        agent="codex",
+        pricing=AgentPricing(kind="estimated_api_equivalent", models=("gpt-x",)),
+    )
+    fake = FakeAgentLayer({}, lambda _: None, available_agents={"codex": codex})
+    fake.discover().agents.pop("codex")  # A caller's edits must not reach later calls.
+    assert fake.discover().agents["codex"].covers_model_pricing("openai/gpt-x")
 
 
 def test_minimum_version(tmp_path: Path, dispatch: Dispatch) -> None:
@@ -609,7 +621,7 @@ def test_bounded_wait_process_group_and_detach(
 ) -> None:
     import os
 
-    from castle_steward_engine.agent_layer import _WAIT_INSPECT_TIMEOUT_SECONDS
+    from castle_steward_engine.agent_layer.client import _WAIT_INSPECT_TIMEOUT_SECONDS
 
     child_pid_file, inspect_marker = tmp_path / "child.pid", tmp_path / "inspected"
     fake_al = _fake_al(

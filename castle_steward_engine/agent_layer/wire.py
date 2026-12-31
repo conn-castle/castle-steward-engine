@@ -1,4 +1,4 @@
-"""Validate Agent Layer quota readings and calculate agent and model pace."""
+"""Agent Layer CLI wire schemas and their projections onto SDK models."""
 
 from __future__ import annotations
 
@@ -6,8 +6,79 @@ from datetime import datetime
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from castle_steward_engine.sdk.providers import QuotaReading, QuotaSnapshot
+from castle_steward_engine.agent_layer.workspace import SIGN_IN_STATUSES
+from castle_steward_engine.sdk.providers import (
+    AgentDiscovery,
+    AgentPricing,
+    AvailableAgent,
+    QuotaReading,
+    QuotaSnapshot,
+    ReadinessOption,
+)
 from castle_steward_engine.sdk.waits import NonBlankStr
+
+
+class _DispatchModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class FieldOption(_DispatchModel):
+    supported: bool | None = None
+    configured: str = ""
+    suggestions: tuple[str, ...] | None = None
+    allow_custom: bool = False
+    source: str | None = None
+    discovery_error: str | None = None
+
+
+class CapabilityOption(_DispatchModel):
+    supported: bool = False
+    reason: str | None = None
+
+
+class DispatchAgentOption(_DispatchModel):
+    agent: NonBlankStr
+    available: bool = False
+    unavailable_reason: str | None = None
+    linked_worktree_trust: ReadinessOption | None = None
+    pricing: AgentPricing | None = None
+    model: FieldOption = Field(default_factory=FieldOption)
+    reasoning_effort: FieldOption = Field(default_factory=FieldOption)
+    session_mcp_servers: CapabilityOption = Field(default_factory=CapabilityOption)
+    session_skills: CapabilityOption = Field(default_factory=CapabilityOption)
+
+
+class DispatchOptions(_DispatchModel):
+    approvals_mode: str | None = None
+    agents: tuple[DispatchAgentOption, ...] = ()
+
+    def to_discovery(self) -> AgentDiscovery:
+        """Project the CLI payload onto the workflow-facing discovery model."""
+        agents: dict[str, AvailableAgent] = {}
+        trust: dict[str, ReadinessOption] = {}
+        for entry in self.agents:
+            if entry.linked_worktree_trust is not None:
+                trust[entry.agent] = entry.linked_worktree_trust
+            if not entry.available:
+                continue
+            pricing = entry.pricing
+            if entry.agent == "codex" and pricing and pricing.models:
+                # Codex strips exactly one openai/ prefix before looking up a rate.
+                bare = (m for m in pricing.models if not m.startswith("openai/"))
+                prefixed = (f"openai/{m}" for m in pricing.models)
+                pricing = pricing.model_copy(update={"models": (*bare, *prefixed)})
+            agents[entry.agent] = AvailableAgent(
+                agent=entry.agent,
+                pricing=pricing,
+                default_model=entry.model.configured.strip() or None,
+                default_reasoning_effort=entry.reasoning_effort.configured.strip() or None,
+                reasoning_effort_supported=entry.reasoning_effort.supported,
+                session_mcp=entry.session_mcp_servers.supported,
+                session_skills=entry.session_skills.supported,
+            )
+        return AgentDiscovery(
+            approvals_mode=self.approvals_mode, agents=agents, linked_worktree_trust=trust
+        )
 
 
 class _WireModel(BaseModel):
@@ -120,11 +191,7 @@ def parse_quota_snapshot(stdout: str) -> QuotaSnapshot:
             by_agent[res.agent] = QuotaReading(
                 status=res.status,
                 reason=reason,
-                blocked=(
-                    res.blocked is True
-                    or reauth_required
-                    or res.status in ("credentials_unavailable", "login_expired")
-                ),
+                blocked=(res.blocked is True or reauth_required or res.status in SIGN_IN_STATUSES),
                 observed_at=obs,
             )
             continue

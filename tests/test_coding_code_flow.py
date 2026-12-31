@@ -45,8 +45,6 @@ from castle_steward_engine.sdk.providers import (
     AgentLayerInspect,
     AgentSpec,
     AvailableAgent,
-    DispatchAgentOption,
-    DispatchOptions,
     QuotaReading,
     QuotaSnapshot,
     ReadinessOption,
@@ -122,8 +120,8 @@ def test_setup_filters_session_mcp_pricing_approvals_and_unignored_mirror(tmp_pa
             ("yolo", True, "trust missing.*trust checkout"),
             ("yolo", False, "trust missing.*trust checkout"),
         ):
-            opt = DispatchAgentOption(agent="codex", available=avail, linked_worktree_trust=trust)
-            al.discovery = DispatchOptions(approvals_mode=mode, agents=(opt,))
+            agents = {"codex": AGENTS_WITH_SKILLS["codex"]} if avail else {}
+            al.discovery = fake_options(agents, approvals_mode=mode, codex_trust=trust)
             assert str(repo) in start_error(eng, "code", base_input(repo), error)
             with pytest.raises(ValueError, match=error):  # Setup repeats the check.
                 eng.run(admitted)
@@ -695,7 +693,7 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     job = Mock(spec=JobInfo)
     job.agent_layer_inspect.return_value = fake_inspect()
     agents = {n: a for n, a in AGENTS_WITH_SKILLS.items() if n != "muse"}
-    job.dispatch_options.return_value = fake_options(
+    job.agent_discovery.return_value = fake_options(
         agents, approvals_mode="yolo", codex_trust=ReadinessOption(ready=True)
     )
     blocked = QuotaReading(blocked=True, status="unavailable", reason="missing_credentials")
@@ -720,7 +718,7 @@ def test_resolve_setup_requires_a_routable_team(tmp_path: Path, ship: bool) -> N
     assert resolve(st_m, job)["assignment"].reviewers[1].agent.model == carbon["model"]
 
     agents["claude"] = AGENTS_WITHOUT_SKILLS["claude"]
-    job.dispatch_options.return_value = fake_options(agents)
+    job.agent_discovery.return_value = fake_options(agents)
     job.agent_quota.return_value = quota_snap(claude=(False, 0.1))
     st_s = state_type.model_validate(
         {"input": base_input(repo, config={"allowed_skills": {"coder": None}})}

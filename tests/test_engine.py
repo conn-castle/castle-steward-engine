@@ -40,6 +40,7 @@ from castle_steward_engine import (
     TurnFailedError,
     UnknownWaitError,
 )
+from castle_steward_engine.agent_layer.workspace import primary_checkout
 from castle_steward_engine.cli import main as cli_main
 from castle_steward_engine.mcp_server import SessionDir
 from castle_steward_engine.sdk import events, retry, waits
@@ -57,7 +58,6 @@ from castle_steward_engine.testing import (
     FakeTurnOutcome,
     SimulatedCrash,
 )
-from castle_steward_engine.turns import primary_checkout
 from tests.conftest import (
     LEAD,
     SPEC,
@@ -1446,12 +1446,21 @@ def test_quota_warnings_follow_provider_state_across_steps_and_resume(tmp_path: 
     graph.wait("gate", ask=lambda _: _q_wait("Continue?"), then=lambda _s, _r: {})
     path = [case[0] for case in cases]
     path.insert(3, "gate")
-    graph.entry(path[0])
+    graph.step("fan", lambda *_: {}).entry("fan")
+    graph.fan_out("fan", "initial", DemoState, lambda s: [s, s])
     for source, target in pairwise([*path, END]):
         graph.edge(source, target)
     workflows = {"demo": Workflow(name="demo", input=DemoInput, state=DemoState, graph=graph)}
-    snapshots = iter(QuotaSnapshot(by_agent={"claude": c, "grok": g}) for _, c, g, _ in cases)
-    agent_layer = FakeAgentLayer(workflows, lambda _: None, quota=lambda _: next(snapshots))
+    readings = iter([cases[0], *cases])
+    start = threading.Barrier(2)
+
+    def quota(_: Path | None) -> QuotaSnapshot:
+        name, claude, grok, _expected = next(readings)
+        if name == "initial":
+            start.wait(timeout=5)  # Both nodes see the same initial reading at once.
+        return QuotaSnapshot(by_agent={"claude": claude, "grok": grok})
+
+    agent_layer = FakeAgentLayer(workflows, lambda _: None, quota=quota)
 
     with Engine(state_dir=tmp_path, agent_layer=agent_layer, workflows=workflows) as eng:
         jid = eng.start("demo", {"items": ["a"]}).job_id

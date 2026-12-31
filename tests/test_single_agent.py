@@ -117,7 +117,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
 
     claude = FakeAgentLayer(workflows, handler, inspect=fake_inspect())
     claude.discovery = fake_options(
-        claude.discovery.available_agents(), codex_trust=ReadinessOption(ready=False)
+        claude.discovery.agents, codex_trust=ReadinessOption(ready=False)
     )
     with Engine(state_dir=tmp_path / "claude", agent_layer=claude, workflows=workflows) as eng:
         jid = eng.start("single-agent-code", dict(job_in, agent=AgentSpec(agent="claude"))).job_id
