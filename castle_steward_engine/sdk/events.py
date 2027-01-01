@@ -99,6 +99,7 @@ class EventBase(BaseModel):
 class JobCreatedEvent(EventBase):
     type: Literal["job_created"] = "job_created"
     workflow: NonBlankStr
+    spawn_node: NonBlankStr | None = None
     group: NonBlankStr
     title: NonBlankStr | None = None
 

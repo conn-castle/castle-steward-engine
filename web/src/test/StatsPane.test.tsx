@@ -26,7 +26,9 @@ describe("Statistics pane", () => {
     { evaluations: [{ ...rating("astra", 8), model: null }] },
     { evaluations: [{ ...rating("astra", 8), scores: {} }] },
     { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
-  ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
+    { is_triage_follow_up: true, parent_job_id: null },
+    { triage_follow_up_ids: [42] },
+  ])("isolates malformed peer stats %j from older peers", async (bad) => {
     const localDevice = makeLocalDevice();
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
     const job = { ...makeWaitJob(), title: "Older peer job", workflow_stats: null,
@@ -34,9 +36,31 @@ describe("Statistics pane", () => {
     vi.stubGlobal("fetch", async (url: string) =>
       jsonResponse({ stats: [new URL(url, location.origin).origin === peer.baseUrl ? { ...job, ...bad } : job] }));
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
-    expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
+    const field = "evaluations" in bad ? "evaluations" : "triage links";
+    expect((await screen.findByRole("alert")).textContent).toContain(`Remote: Malformed /api/stats ${field}`);
     expect(screen.getByText("Older peer job")).toBeTruthy();
     expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
+  });
+
+  it("links only post-merge triage relatives on their own device", async () => {
+    const job = { ...makeWaitJob(), workflow_stats: null };
+    const stats = [
+      { ...job, job_id: "parent", triage_follow_up_ids: ["first", "second"] },
+      { ...job, job_id: "first", parent_job_id: "parent", is_triage_follow_up: true },
+      { ...job, job_id: "cleanup", parent_job_id: "other", workflow: "cleanup-task" },
+      { ...job, job_id: "other" },
+    ];
+    vi.stubGlobal("fetch", async () => jsonResponse({ stats }));
+    const select = vi.fn();
+    render(<StatsPane devices={[{ ...makeLocalDevice(), id: "peer" }]} group={null} onSelectJob={select} onMobileBack={vi.fn()} />);
+    const links = await screen.findAllByTitle(/post-merge triage/);
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows.map((row) => within(row).queryAllByTitle(/post-merge triage/).length)).toEqual([2, 1, 0, 0]);
+    expect(links.map((a) => a.getAttribute("href"))).toEqual(
+      ["first", "second", "parent"].map((id) => `#device=peer&job=${id}`),
+    );
+    for (const link of links) fireEvent.click(link);
+    expect(select.mock.calls).toEqual([["peer", "first"], ["peer", "second"], ["peer", "parent"]]);
   });
 
   it("accepts stats serialized by the coding plugin", () => {
@@ -80,6 +104,8 @@ describe("Statistics pane", () => {
       escalation_wait_count: day === 1 ? 1 : 0,
       workflow_stats: ws,
       evaluations: [],
+      is_triage_follow_up: false,
+      triage_follow_up_ids: [],
     });
     // Served oldest-first; the pane must show newest-first.
     const stats = [

@@ -1787,7 +1787,10 @@ def test_post_merge_triage_auto_spawn_and_human_wait(
         stray.write_text("dirty", encoding="utf-8")
         payload = {
             "summary": "Missing null guard on merged path.",
-            "follow_up_jobs": [{"title": "Guard nil input", "task": "Add null check in app.py."}],
+            "follow_up_jobs": [
+                {"title": "Guard nil input", "task": "Add null check in app.py."},
+                {"title": "Cover empty input", "task": "Add regression tests."},
+            ],
         }
         assert ctx.call_tool("submit_post_merge_triage", payload).is_error
         stray.unlink()
@@ -1803,10 +1806,19 @@ def test_post_merge_triage_auto_spawn_and_human_wait(
         ship_state = ShipState.model_validate(done.state)
         assert ship_state.assignment is not None
         assert triage_agents[0].agent != ship_state.assignment.coder.agent
-        children = [j for j in eng.list_jobs() if j.parent_job_id == jid]
-        assert len(children) == 1 and children[0].workflow == "code-and-ship"
-        assert children[0].phase == "queued" and children[0].title == "Guard nil input"
-        child_input = cast(dict[str, Any], eng.inspect(children[0].job_id).input)
+        (parent,) = eng.stats(workflow="ship")
+        children = {row.job_id: row for row in eng.stats(workflow="code-and-ship")}
+        assert not parent.is_triage_follow_up and len(children) == 2
+        assert all(
+            c.is_triage_follow_up and c.parent_job_id == jid and c.phase == "queued"
+            for c in children.values()
+        )
+        first, second = parent.triage_follow_up_ids
+        assert (children[first].title, children[second].title) == (
+            "Guard nil input",
+            "Cover empty input",
+        )
+        child_input = cast(dict[str, Any], eng.inspect(first).input)
         assert Path(child_input["checkout"]).resolve() == (auto_dir / "repo-main").resolve()
         assert child_input["title"] == "Guard nil input"
         assert child_input["base_branch"] == "release/v2"

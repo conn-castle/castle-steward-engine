@@ -586,7 +586,7 @@ class Store:
                     conflict = f"Checkout {lock_path} is already locked by active job {holder}"
             raise JobStateError(conflict) from exc
 
-    def create_jobs(self, jobs: Sequence[JobRecord]) -> None:
+    def create_jobs(self, jobs: Sequence[JobRecord], *, spawn_node: str | None = None) -> None:
         """Insert every job and its `job_created` event in one transaction."""
         with self._write_session() as session:
             for job in jobs:
@@ -595,6 +595,7 @@ class Store:
                     ts=datetime.now(UTC),
                     job_id=job.job_id,
                     workflow=job.workflow,
+                    spawn_node=spawn_node,
                     group=job.group_name,
                     title=job.title,
                 )
@@ -603,6 +604,28 @@ class Store:
                     session, job, conflict=f"Job {job.job_id} already exists or shares a lock path"
                 )
             session.commit()
+
+    def spawned_jobs(self, parent_ids: Collection[UUID], node: str) -> dict[UUID, list[UUID]]:
+        """Creation events are inserted in submission order within each atomic batch."""
+        result: dict[UUID, list[UUID]] = {}
+        if not parent_ids:
+            return result
+        with self._read_session() as session:
+            for batch in batched(dict.fromkeys(parent_ids), _SQLITE_IN_BATCH, strict=False):
+                stmt = (
+                    select(JobRecord.parent_job_id, JobRecord.job_id)
+                    .join(EventRecord, col(EventRecord.job_id) == JobRecord.job_id)
+                    .where(
+                        col(JobRecord.parent_job_id).in_(batch),
+                        EventRecord.type == "job_created",
+                        func.json_extract(EventRecord.payload_json, "$.spawn_node") == node,
+                    )
+                    .order_by(col(EventRecord.id))
+                )
+                for parent_id, child_id in session.exec(stmt):
+                    assert parent_id is not None
+                    result.setdefault(parent_id, []).append(child_id)
+        return result
 
     def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
         """Return one task's children in request order."""

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { type CodingWorkflowStats, fetchStats, parseCodingStats } from "../api";
 import {
   formatCost,
@@ -138,6 +138,19 @@ export function StatsPane({
   onSelectJob: (deviceId: string, jobId: string) => void;
   onMobileBack: () => void;
 }) {
+  function jobLink(deviceId: string, jobId: string, title: string) {
+    return {
+      href: jobHash(deviceId, jobId),
+      title,
+      onClick(e: MouseEvent<HTMLAnchorElement>) {
+        e.stopPropagation();
+        if (!isPlainLeftClick(e)) return;
+        e.preventDefault();
+        onSelectJob(deviceId, jobId);
+      },
+    };
+  }
+
   const [windowKey, setWindowKey] = useState<WindowKey>("All");
   const [state, setState] = useState<{
     loading: boolean;
@@ -304,17 +317,7 @@ export function StatsPane({
                         />
                       </td>
                       <td className="stat-job">
-                        <a
-                          className="stat-title"
-                          href={jobHash(deviceId, job.job_id)}
-                          title={jobTitle(job)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (!isPlainLeftClick(e)) return;
-                            e.preventDefault();
-                            onSelectJob(deviceId, job.job_id);
-                          }}
-                        >
+                        <a className="stat-title" {...jobLink(deviceId, job.job_id, jobTitle(job))}>
                           <span>{jobTitle(job)}</span>
                         </a>
                         <div className="stat-meta">
@@ -322,6 +325,24 @@ export function StatsPane({
                           <span>{shortId(job.job_id)}</span>
                           {group === null && <span>{job.group}</span>}
                           {coding && <PrLink coding={coding} />}
+                          {job.is_triage_follow_up && job.parent_job_id && (
+                            <a
+                              className="stat-triage"
+                              {...jobLink(deviceId, job.parent_job_id,
+                                `Created by post-merge triage · Open parent ${shortId(job.parent_job_id)}`)}
+                            >
+                              ↑ Parent
+                            </a>
+                          )}
+                          {job.triage_follow_up_ids.map((id, i, ids) => (
+                            <a
+                              key={id}
+                              className="stat-triage"
+                              {...jobLink(deviceId, id, `Open post-merge triage follow-up ${shortId(id)}`)}
+                            >
+                              ↓ Follow-up{ids.length > 1 && ` ${i + 1}`}
+                            </a>
+                          ))}
                           {BUILTIN_CODING.has(job.workflow) && job.workflow_stats !== null && coding === null && (
                             <span
                               className="warn-pill"
