@@ -145,6 +145,8 @@ describe("App navigation and job selection", () => {
     act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 9, type: "job_completed", job_id: done.job_id, ts: done.updated_at })));
     await waitFor(() => expect(titles()[0]).toBe("Just finished"));
 
+    click("Next");
+    await waitFor(() => expect(pager()).toBe("51–100 of 122"));
     const search = list.getByRole("searchbox", { name: "Search jobs" });
     fireEvent.change(search, { target: { value: "Local 11" } });
     await waitFor(() => expect(titles()).toEqual(["Local 11", ...Array.from({ length: 10 }, (_, n) => `Local ${110 + n}`)]));
@@ -152,6 +154,10 @@ describe("App navigation and job selection", () => {
     await waitFor(() => expect(titles()[0]).toBe("Local 119"));
     fireEvent.change(search, { target: { value: "nothing" } });
     await list.findByText("No jobs match this search.");
+    fireEvent.click(list.getByRole("option", { name: "Recently updated" }));
+    fireEvent.change(search, { target: { value: "" } });
+    await waitFor(() => expect(titles()[0]).toBe("Just finished"));
+    expect(pager()).toBe("1–50 of 122");
   });
 
   it("searches open jobs by every word or the start of the ID", async () => {

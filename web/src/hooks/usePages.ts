@@ -69,6 +69,8 @@ export function usePages<T>({
   const scopeKey = scope === null ? null : JSON.stringify([scope, devices.map((d) => d.id)]);
   const listKey = `${scopeKey}:${query}`;
   const [requested, setRequested] = useState({ listKey, page: 0 });
+  // Reset now, so returning to an earlier search or order starts at its first page again.
+  if (requested.listKey !== listKey) setRequested({ listKey, page: 0 });
   const page = requested.listKey === listKey ? requested.page : 0;
   const id = `${listKey}:${page}`;
   const [loaded, setLoaded] = useState<LoadedPage<T> | null>(null);
