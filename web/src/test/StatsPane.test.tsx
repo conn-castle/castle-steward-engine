@@ -26,7 +26,9 @@ describe("Statistics pane", () => {
     { evaluations: [{ ...rating("astra", 8), model: null }] },
     { evaluations: [{ ...rating("astra", 8), scores: {} }] },
     { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
-  ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
+    { is_triage_follow_up: true, parent_job_id: null },
+    { triage_follow_up_ids: [42] },
+  ])("isolates malformed peer stats %j from older peers", async (bad) => {
     const localDevice = makeLocalDevice();
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
     const job = { ...makeWaitJob(), title: "Older peer job", workflow_stats: null,
@@ -34,7 +36,8 @@ describe("Statistics pane", () => {
     vi.stubGlobal("fetch", async (url: string) =>
       jsonResponse({ stats: [new URL(url, location.origin).origin === peer.baseUrl ? { ...job, ...bad } : job] }));
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
-    expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
+    const field = "evaluations" in bad ? "evaluations" : "triage links";
+    expect((await screen.findByRole("alert")).textContent).toContain(`Remote: Malformed /api/stats ${field}`);
     expect(screen.getByText("Older peer job")).toBeTruthy();
     expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
   });

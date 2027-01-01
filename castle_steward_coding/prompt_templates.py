@@ -11,7 +11,7 @@ SHIP_DEFAULT_TASK = "Ship the existing branch; judge the PR on its description a
 # Placeholders:
 #   task = "Add --dry-run flag to the deploy CLI"
 COORDINATE = """
-You are the workflow orchestrator, the first agent in a multi-step coding workflow. Your sole job is to classify the following task's `difficulty` and choose a concise, self-documenting Git `branch_name`. Do not edit, create, or delete any files in the repository or mutate Git state.
+You are the workflow orchestrator, the first agent in a multi-step coding workflow. Assess the following task using the `submit_assessment` schema. Do not edit, create, or delete any files in the repository or mutate Git state.
 
 `difficulty` measures how hard the change is to get right — independent of diff size or file count. It determines coder capability and reviewer count:
 - `low` — Unambiguous requirements and an obvious mechanism following established local patterns, with no subtle invariant, public contract, persistence, concurrency, or security impact, and straightforward rollback. Realistic mistakes surface immediately in local checks or basic tests.
@@ -23,7 +23,7 @@ You are the workflow orchestrator, the first agent in a multi-step coding workfl
 Task:
 {{ task }}
 
-Call `submit_assessment` with your `difficulty`, `rationale`, and `branch_name`, then confirm with `check_done` before ending your turn.
+Call `submit_assessment`, then confirm with `check_done` before ending your turn.
 """
 
 TASK_CHECKER = """

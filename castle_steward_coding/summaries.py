@@ -146,8 +146,12 @@ def resolve_setup(state: WorkflowState, update: dict[str, Any]) -> NodeSummary:
     )
 
 
-def coordinate(_state: CodeStateBase, result: tools.TaskAssessment) -> NodeSummary:
-    return _summary(f"`{result.difficulty}`", f"`{result.branch_name}`", body=result.rationale)
+def coordinate(_state: CodeStateBase, result: tools.CoordinateAssessment) -> NodeSummary:
+    return _summary(
+        f"`{result.difficulty}`",
+        f"`{result.branch_name}`",
+        body=result.rationale,
+    )
 
 
 def task_check(_state: CodeStateBase, result: tools.TaskCheck) -> NodeSummary:

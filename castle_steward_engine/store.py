@@ -55,6 +55,7 @@ from castle_steward_engine.sdk.events import (
     EventBase,
     JobCreatedEvent,
     JobFailedEvent,
+    JobTitleChangedEvent,
     ReplyRecordedEvent,
     TurnUsage,
     WaitOpenedEvent,
@@ -585,7 +586,7 @@ class Store:
                     conflict = f"Checkout {lock_path} is already locked by active job {holder}"
             raise JobStateError(conflict) from exc
 
-    def create_jobs(self, jobs: Sequence[JobRecord]) -> None:
+    def create_jobs(self, jobs: Sequence[JobRecord], *, spawn_node: str | None = None) -> None:
         """Insert every job and its `job_created` event in one transaction."""
         with self._write_session() as session:
             for job in jobs:
@@ -594,6 +595,7 @@ class Store:
                     ts=datetime.now(UTC),
                     job_id=job.job_id,
                     workflow=job.workflow,
+                    spawn_node=spawn_node,
                     group=job.group_name,
                     title=job.title,
                 )
@@ -603,24 +605,26 @@ class Store:
                 )
             session.commit()
 
-    def triage_follow_ups(self, parent_ids: Collection[UUID]) -> dict[UUID, list[UUID]]:
-        """The ship stage's only nonblocking code-and-ship spawn is post-merge triage."""
-        parent = aliased(JobRecord)
-        stmt = (
-            select(parent.job_id, JobRecord.job_id)
-            .join(JobRecord, col(JobRecord.parent_job_id) == parent.job_id)
-            .where(
-                col(parent.job_id).in_(parent_ids),
-                col(parent.workflow).in_(("ship", "code-and-ship", "cleanup-task")),
-                JobRecord.workflow == "code-and-ship",
-                col(JobRecord.parent_task_id).is_(None),
-            )
-            .order_by(col(JobRecord.created_at), col(JobRecord.job_id))
-        )
+    def spawned_jobs(self, parent_ids: Collection[UUID], node: str) -> dict[UUID, list[UUID]]:
+        """Creation events are inserted in submission order within each atomic batch."""
         result: dict[UUID, list[UUID]] = {}
+        if not parent_ids:
+            return result
         with self._read_session() as session:
-            for parent_id, child_id in session.exec(stmt):
-                result.setdefault(parent_id, []).append(child_id)
+            for batch in batched(dict.fromkeys(parent_ids), _SQLITE_IN_BATCH, strict=False):
+                stmt = (
+                    select(JobRecord.parent_job_id, JobRecord.job_id)
+                    .join(EventRecord, col(EventRecord.job_id) == JobRecord.job_id)
+                    .where(
+                        col(JobRecord.parent_job_id).in_(batch),
+                        EventRecord.type == "job_created",
+                        func.json_extract(EventRecord.payload_json, "$.spawn_node") == node,
+                    )
+                    .order_by(col(EventRecord.id))
+                )
+                for parent_id, child_id in session.exec(stmt):
+                    assert parent_id is not None
+                    result.setdefault(parent_id, []).append(child_id)
         return result
 
     def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
@@ -744,6 +748,19 @@ class Store:
             removed = self._remove_stopped(session)
             session.commit()
         return removed or wake
+
+    def set_job_title(self, job_id: UUID, title: str) -> None:
+        """Record the accepted title once, including on replay after a pause."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.title == title:
+                return
+            event = self._add_event(session, job_id, JobTitleChangedEvent, title=title)
+            job.title = event.title
+            job.updated_at = event.ts.isoformat()
+            session.commit()
 
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
         """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""

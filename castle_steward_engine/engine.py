@@ -958,7 +958,7 @@ class Engine:
             job_ids = [job.job_id for job, _ in batch]
             # Include parents outside the requested window or batch.
             parent_ids = {job.parent_job_id for job, _ in batch if job.parent_job_id}
-            follow_ups = self.store.triage_follow_ups(parent_ids.union(job_ids))
+            follow_ups = self.store.spawned_jobs(parent_ids.union(job_ids), "spawn_triage_jobs")
             evaluations = self.store.list_evaluations(job_ids)
             events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
             for job, record in batch:

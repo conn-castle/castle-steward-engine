@@ -6,7 +6,7 @@ import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
-from castle_steward_coding import code, git_ops, models, setup, workflows, worktree
+from castle_steward_coding import code, git_ops, models, setup, tools, workflows, worktree
 from castle_steward_coding.cleanup import prompts, summaries
 from castle_steward_coding.cleanup.state import (
     CleanupInput,
@@ -92,8 +92,11 @@ def _child_jobs(state: CleanupState) -> list[ChildJob]:
     return [
         ChildJob(
             workflow=CLEANUP_TASK_WORKFLOW.name,
-            # The dashboard shows the task's first line as the job title.
-            input={**inputs, "task": f"{item.title}\n\n{item.task}"},
+            input={
+                **inputs,
+                "title": tools.short_title(item.title),
+                "task": f"{item.title}\n\n{item.task}",
+            },
         )
         for item in state.current_wave()
     ]
@@ -213,7 +216,9 @@ def _build_graph() -> Graph[CleanupState]:
 
 def _cleanup_label(job_input: CleanupInput) -> JobLabel:
     # Cleanup input has no task to name the job after, and the dashboard already shows the repo.
-    return workflows.coding_label(job_input).model_copy(update={"title": "Codebase cleanup"})
+    return workflows.coding_label(job_input).model_copy(
+        update={"title": job_input.title or "Codebase cleanup"}
+    )
 
 
 CLEANUP_WORKFLOW = Workflow(

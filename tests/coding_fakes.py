@@ -37,7 +37,8 @@ from castle_steward_engine.testing import (
 from tests import _fake_gh_cli
 from tests.conftest import commit, fake_inspect, git, init_worktree, priced_agent
 
-ASSESS_LOW: dict[str, Any] = {"difficulty": "low", "rationale": "small", "branch_name": "feat/task"}
+MANUAL_LOW: dict[str, Any] = {"difficulty": "low", "rationale": "small", "branch_name": "feat/task"}
+ASSESS_LOW = {**MANUAL_LOW, "title": "Add feature"}
 RETRO_PAYLOAD: dict[str, Any] = {
     "value": 8,
     "correctness": 8,
@@ -259,6 +260,7 @@ def coding_handler(
             payload = {
                 "difficulty": difficulty,
                 "branch_name": branch_name,
+                "title": "Add feature",
                 "rationale": f"{difficulty} change",
             }
         elif key == "submit_task_check":

@@ -99,8 +99,14 @@ class EventBase(BaseModel):
 class JobCreatedEvent(EventBase):
     type: Literal["job_created"] = "job_created"
     workflow: NonBlankStr
+    spawn_node: NonBlankStr | None = None
     group: NonBlankStr
     title: NonBlankStr | None = None
+
+
+class JobTitleChangedEvent(EventBase):
+    type: Literal["job_title_changed"] = "job_title_changed"
+    title: NonBlankStr
 
 
 class JobEvent(EventBase):
@@ -197,6 +203,7 @@ class ReplyRecordedEvent(EventBase):
 
 type RunEvent = Annotated[
     JobCreatedEvent
+    | JobTitleChangedEvent
     | JobEvent
     | JobFailedEvent
     | JobWarningEvent
@@ -231,6 +238,7 @@ __all__ = [
     "JobCreatedEvent",
     "JobEvent",
     "JobFailedEvent",
+    "JobTitleChangedEvent",
     "JobWarningEvent",
     "NodeSummary",
     "ReplyRecordedEvent",

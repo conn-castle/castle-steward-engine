@@ -25,8 +25,13 @@ from castle_steward_engine.sdk.providers import (
     ReadinessOption,
 )
 from castle_steward_engine.sdk.workflow import load_workflow
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_options
-from tests.coding_fakes import start_error
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    SimulatedCrash,
+    fake_options,
+)
+from tests.coding_fakes import ASSESS_LOW, start_error
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
@@ -81,9 +86,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         assert ctx.workdir == repo.resolve()
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(
-                t, {"difficulty": "medium", "rationale": "moderate", "branch_name": "feat/add"}
-            )
+            ctx.call_tool(t, dict(ASSESS_LOW, difficulty="medium", title="Add a new feature"))
         elif t == "submit_code_review":
             assert "## Human decisions" not in ctx.prompt
             ctx.call_tool(t, {"summary": "lgtm", "blocking_findings": []})
@@ -93,13 +96,29 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
 
-    al = FakeAgentLayer(workflows, handler, inspect=fake_inspect(), available_agents=_CODEX_ONLY)
+    crash = iter([True])
+    al = FakeAgentLayer(
+        workflows,
+        handler,
+        inspect=fake_inspect(),
+        available_agents=_CODEX_ONLY,
+        crash_on_wait=lambda _: next(crash, False),
+    )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=workflows) as eng:
         jid = eng.start(
             "single-agent-code",
             {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")},
         ).job_id
+        with pytest.raises(SimulatedCrash):
+            eng.run(jid)
+        eng.pause(jid)
+        assert eng.inspect(jid).title == "Add feature"
+        eng.resume(jid)
         st = eng.run(jid)
+        assert eng.inspect(jid).title == "Add a new feature"
+        assert [e.title for e in eng.events(jid) if e.type == "job_title_changed"] == [
+            "Add a new feature"
+        ]
         assert st.phase == "completed" and st.state is not None
         reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))
         assert reloaded.setup is not None and reloaded.setup.orchestrator == expected
@@ -121,8 +140,11 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
         claude.discovery.agents, codex_trust=ReadinessOption(ready=False)
     )
     with Engine(state_dir=tmp_path / "claude", agent_layer=claude, workflows=workflows) as eng:
-        jid = eng.start("single-agent-code", dict(job_in, agent=AgentSpec(agent="claude"))).job_id
+        jid = eng.start(
+            "single-agent-code", dict(job_in, agent=AgentSpec(agent="claude"), title="My feature")
+        ).job_id
         assert eng.run(jid).phase == "completed"
+        assert eng.inspect(jid).title == "My feature"
 
     def fail_inspect(path: Path) -> Any:
         assert path == repo
@@ -175,10 +197,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     def flip_after_coordinate(ctx: FakeTurnContext) -> None:
         nonlocal current_quota
         assert ctx.active_turn.expects_tool == "submit_assessment"
-        ctx.call_tool(
-            "submit_assessment",
-            {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"},
-        )
+        ctx.call_tool("submit_assessment", ASSESS_LOW)
         current_quota = QuotaSnapshot(by_agent={"codex": QuotaReading(blocked=True)})
 
     al_mid = FakeAgentLayer(
@@ -204,9 +223,7 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
     def pin_handler(ctx: FakeTurnContext) -> None:
         t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
         if t == "submit_assessment":
-            ctx.call_tool(
-                t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
-            )
+            ctx.call_tool(t, ASSESS_LOW)
             al_pin.discovery = fake_options(
                 {"codex": current_codex.model_copy(update={"default_model": "later-model"})}
             )
@@ -270,9 +287,7 @@ def test_single_agent_code_exits_at_review_cap_and_stall_without_escalating(
             nonlocal commits
             t, chk = ctx.active_turn.expects_tool, ctx.active_turn.expects_check
             if t == "submit_assessment":
-                ctx.call_tool(
-                    t, {"difficulty": "low", "rationale": "quick", "branch_name": "fix/quick"}
-                )
+                ctx.call_tool(t, ASSESS_LOW)
             elif t == "submit_code_review":
                 ctx.call_tool(t, {"summary": "bad", "blocking_findings": ["fix"]})
             elif chk == "commit":

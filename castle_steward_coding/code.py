@@ -296,7 +296,7 @@ def add_code_stage[S: CodeStateBase](
     g.agent(
         "coordinate",
         role=ORCHESTRATOR,
-        expects=tools.TaskAssessment,
+        expects=tools.CoordinateAssessment,
         ask=lambda s: Turn(
             session="orchestrator:coordinate",
             prompt=prompts.coordinate_prompt(s),
@@ -307,6 +307,7 @@ def add_code_stage[S: CodeStateBase](
         ),
         then=lambda _s, r: {"coordination": r},
         summary=summaries.coordinate,
+        job_title=lambda s, r: r.title if s.input.title is None else None,
     )
     if safe_worktree:
         g.step(
