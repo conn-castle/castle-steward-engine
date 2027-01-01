@@ -83,8 +83,8 @@ def _timeline(*steps: tuple[int, str, dict[str, Any]]) -> list[RunEvent]:
         ),
         (
             Phase.ABANDONED,
-            30,
-            [(0, "job_started", {}), (10, "wait_opened", _PLANNED), (20, "job_abandoned", {})],
+            20,
+            [(0, "job_started", {}), (10, "wait_opened", _PLANNED)],
             10,
             10,
             (1, 0),
@@ -109,46 +109,30 @@ def _timeline(*steps: tuple[int, str, dict[str, Any]]) -> list[RunEvent]:
         # Shutdown drain (`job_queued`) preserves prior engine work; crash gap does not.
         (
             Phase.COMPLETED,
-            120,
-            [
-                (0, "job_started", {}),
-                (30, "job_queued", {}),
-                (45, "job_started", {}),
-                (50, "job_completed", {}),
-            ],
+            50,
+            [(0, "job_started", {}), (30, "job_queued", {}), (45, "job_started", {})],
             35,
             0,
             (0, 0),
         ),
         (
             Phase.COMPLETED,
-            120,
-            [(0, "job_started", {}), (100, "job_started", {}), (110, "job_completed", {})],
+            110,
+            [(0, "job_started", {}), (100, "job_started", {})],
             10,
             0,
             (0, 0),
         ),
-        # A job whose final event is missing still counts up to when it ended.
-        (Phase.COMPLETED, 30, [(0, "job_started", {})], 30, 0, (0, 0)),
-        (
-            Phase.ABANDONED,
-            30,
-            [(0, "job_started", {}), (10, "wait_opened", _PLANNED), (11, "job_waiting", {})],
-            10,
-            20,
-            (1, 0),
-        ),
         # Re-opening the same wait_id after withdrawal does not double-count it.
         (
             Phase.COMPLETED,
-            30,
+            20,
             [
                 (0, "job_started", {}),
                 (5, "wait_opened", _PLANNED),
                 (10, "wait_withdrawn", {"wait_id": "w1", "node": "ask"}),
                 (12, "wait_opened", _PLANNED),
                 (15, "reply_recorded", _REPLY),
-                (20, "job_completed", {}),
             ],
             12,
             8,
@@ -164,9 +148,14 @@ def test_derive_job_activity(
     want_wait: int,
     want_waits: tuple[int, int],
 ) -> None:
-    st = derive_job_activity(_timeline(*steps), phase=phase, now=_m(now_min))
-    assert (st.engine_seconds, st.human_wait_seconds) == (want_engine * 60, want_wait * 60)
-    assert (st.planned_wait_count, st.escalation_wait_count) == want_waits
+    timelines = [steps]
+    if phase in (Phase.COMPLETED, Phase.ABANDONED):
+        # The final event is written after the job ends, and must not change its time.
+        timelines.append([*steps, (now_min + 5, f"job_{phase}", {})])
+    for timeline in timelines:
+        st = derive_job_activity(_timeline(*timeline), phase=phase, now=_m(now_min))
+        assert (st.engine_seconds, st.human_wait_seconds) == (want_engine * 60, want_wait * 60)
+        assert (st.planned_wait_count, st.escalation_wait_count) == want_waits
 
 
 def test_store_rejects_naive_bounds_and_diff_stats_counts_binary_files(

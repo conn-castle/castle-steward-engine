@@ -21,6 +21,8 @@ from castle_steward_engine.sdk.events import (
 )
 from castle_steward_engine.status import EvaluationStats, JobActivity, JobSummary, Phase
 
+# `job_completed` and `job_abandoned` are left out because `ended_at` says when a job ended. They
+# are written slightly later, so using them too would change the time once they arrive.
 ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {
         "job_started",
@@ -29,8 +31,6 @@ ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
         "job_paused",
         "job_resumed",
         "job_failed",
-        "job_completed",
-        "job_abandoned",
         "wait_opened",
         "agent_wait_opened",
         "wait_withdrawn",
@@ -129,9 +129,6 @@ class _ActivityClock:
                 self.in_run = False
             case JobEvent(type="job_paused") | JobFailedEvent():
                 self.in_run, self.suspended = False, True
-            case JobEvent(type="job_completed" | "job_abandoned"):
-                self.in_run, self.suspended = False, False
-                self.open_waits.clear()
             case WaitOpenedEvent() | AgentWaitOpenedEvent():
                 self.open_waits.add(ev.wait_id)
                 self.wait_is_escalation[ev.wait_id] = ev.wait.is_escalation
@@ -143,26 +140,18 @@ def derive_job_activity(events: Iterable[RunEvent], *, phase: Phase, now: dateti
     """Derive a job's activity totals from its activity events and current phase.
 
     Engine time runs from `job_started` until the run closes (`job_waiting`, `job_queued`,
-    `job_paused`, `job_failed`, `job_completed`, or `job_abandoned`) and pauses while any human
-    wait is open. Human wait time is the wall-clock union of open waits while the job is active
-    (suspended while paused, failed, or ended). Open intervals on live jobs count up to `now`.
-
-    For an ended job, `now` is when it ended. That closes its last interval even if its final
-    event, which is written just afterwards, is missing.
+    `job_paused`, `job_failed`, or the job ending) and pauses while any human wait is open. Human
+    wait time is the wall-clock union of open waits while the job is active (suspended while paused
+    or failed). Open intervals count up to `now`, which for an ended job is when it ended.
     """
     clock = _ActivityClock()
     for ev in events:
-        clock.apply(ev)
-    if phase in (Phase.COMPLETED, Phase.ABANDONED):
-        clock.accrue(now)
+        if ev.type in ACTIVITY_EVENT_TYPES:
+            clock.apply(ev)
 
-    clock.in_run = clock.in_run and phase in (Phase.RUNNING, Phase.PAUSING)
-    clock.suspended = clock.suspended or phase in (
-        Phase.PAUSED,
-        Phase.FAILED,
-        Phase.COMPLETED,
-        Phase.ABANDONED,
-    )
+    ended = phase in (Phase.COMPLETED, Phase.ABANDONED)
+    clock.in_run = clock.in_run and (ended or phase in (Phase.RUNNING, Phase.PAUSING))
+    clock.suspended = clock.suspended or phase in (Phase.PAUSED, Phase.FAILED)
     clock.accrue(now)
 
     escalations = sum(clock.wait_is_escalation.values())

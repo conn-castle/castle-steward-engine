@@ -550,6 +550,17 @@ def test_as_of_keeps_ended_rows_and_totals_while_jobs_change(tmp_path: Path) -> 
         assert engine.stats_summary() != before[1]
 
 
+def test_late_final_event_does_not_change_an_ended_jobs_time(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        rows = engine.stats(ended=True)
+        for jid in ids[:9:2]:
+            engine.store.append_event(jid, JobEvent, type="job_completed")
+        with engine.store.db_engine.begin() as conn:
+            conn.exec_driver_sql("DELETE FROM job_activity")
+        assert engine.stats(ended=True) == rows
+
+
 def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) -> None:
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         ids = _seed_stats_jobs(engine.store)
