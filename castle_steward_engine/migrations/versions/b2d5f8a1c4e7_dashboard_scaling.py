@@ -42,7 +42,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_waits_unanswered", "waits", ["job_id"], sqlite_where=sa.text("answered_at IS NULL")
     )
-    op.create_index("ix_turns_job_cost", "turns", ["job_id", "cost_usd", "completed_at"])
+    op.create_index("ix_turns_job_cost", "turns", ["job_id", "cost_usd"])
 
 
 def downgrade() -> None:

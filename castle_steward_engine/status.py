@@ -50,7 +50,7 @@ class JobFilters(TypedDict, total=False):
     until: datetime | None  # `created_at` before
     search: str | None  # every word is in the title, group or workflow, or starts the job ID
     ended: bool | None
-    # Only jobs created before this, with `ended`, costs, times and ratings as they were then.
+    # Only jobs created before this, with `ended` as it was then.
     as_of: datetime | None
     related_to: UUID | None  # that job's parent and children
 

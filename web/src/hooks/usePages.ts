@@ -10,8 +10,6 @@ interface LoadedPage<T> {
   rows: T[];
   total: number;
   hasMore: boolean;
-  /** The time each device's rows describe, or `null` before any have loaded. */
-  asOf: Record<string, string> | null;
   errors: string[];
 }
 
@@ -21,11 +19,13 @@ export interface Pages<T> extends LoadedPage<T> {
   goTo: (page: number) => void;
 }
 
-type DeviceRow<T> = { device: DeviceInfo; row: T };
+export type DeviceRow<T> = { device: DeviceInfo; row: T };
 
 /** Where a later page starts on each device, leaving out any device an earlier page is missing. */
 interface PageStart {
   devices: Map<string, { offset: number; asOf: string }>;
+  /** The number of `local` rows on earlier pages. */
+  local: number;
   errors: string[];
 }
 
@@ -71,7 +71,6 @@ export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
     rows: rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE),
     total: rows.length,
     hasMore: page < last,
-    asOf: null,
     errors: [],
     loading: false,
     goTo: (next) => setRequested({ query, page: next }),
@@ -81,14 +80,14 @@ export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
 /**
  * Pages through one sorted list that several devices each serve part of. Each page records how many
  * rows it took from each device, which is where the next page starts, so pages open in sequence.
- * Later pages show the list as it was when the first one loaded. Without `version`, the first page
- * does too, in every order, until `scope` changes.
+ * Later pages show the list as it was when the first one loaded.
  */
 export function usePages<T>({
   devices,
   scope,
   query,
-  version,
+  version = "",
+  local = [],
   fetchPage,
   compare,
 }: {
@@ -99,6 +98,8 @@ export function usePages<T>({
   query: string;
   /** Changing it reloads the first page if that is open. */
   version?: string;
+  /** Rows already in memory to merge in, filtered and sorted for `query`. */
+  local?: DeviceRow<T>[];
   fetchPage: (device: DeviceInfo, request: PageRequest) => Promise<ServerPage<T>>;
   compare: (a: T, b: T) => number;
 }): Pages<DeviceRow<T>> {
@@ -112,8 +113,8 @@ export function usePages<T>({
   const [loaded, setLoaded] = useState<(LoadedPage<DeviceRow<T>> & { scope: string }) | null>(null);
   const startsRef = useRef<{ listKey: string; pages: PageStart[] }>({ listKey, pages: [] });
   const reloadKey = page === 0 ? version : "";
-  const latestRef = useRef({ devices, fetchPage, compare });
-  latestRef.current = { devices, fetchPage, compare };
+  const latestRef = useRef({ devices, local, fetchPage, compare });
+  latestRef.current = { devices, local, fetchPage, compare };
 
   useEffect(() => {
     if (scopeKey === null) return;
@@ -121,40 +122,44 @@ export function usePages<T>({
     const { pages } = startsRef.current;
     const start = page > 0 ? pages[page] : null;
     const controller = new AbortController();
-    const { fetchPage, compare } = latestRef.current;
+    const { local, fetchPage, compare } = latestRef.current;
     const devices = latestRef.current.devices.filter((d) => !start || start.devices.has(d.id));
-    const kept = version === undefined && loaded?.scope === scopeKey ? loaded.asOf : null;
-    const startOf = (device: DeviceInfo) =>
-      start?.devices.get(device.id) ?? { offset: 0, asOf: kept?.[device.id] ?? null };
+    const startOf = (device: DeviceInfo) => start?.devices.get(device.id) ?? { offset: 0, asOf: null };
+    const localStart = start?.local ?? 0;
     void Promise.allSettled(
       devices.map((device) =>
         fetchPage(device, { ...startOf(device), limit: PAGE_SIZE, signal: controller.signal }),
       ),
     ).then((results) => {
       if (controller.signal.aborted) return;
-      const queues = results.flatMap((res, n) =>
-        res.status === "fulfilled" ? [{ device: devices[n], ...res.value, taken: 0 }] : [],
-      );
+      const served = results.flatMap((res, n) => {
+        if (res.status === "rejected") return [];
+        const device = devices[n];
+        return [{ ...res.value, device, rows: res.value.rows.map((row) => ({ device, row })), taken: 0 }];
+      });
+      const held = { rows: local.slice(localStart, localStart + PAGE_SIZE), taken: 0 };
       const rows: DeviceRow<T>[] = [];
       while (rows.length < PAGE_SIZE) {
-        const ready = queues.filter((q) => q.taken < q.rows.length);
+        const ready = [held, ...served].filter((q) => q.taken < q.rows.length);
         if (ready.length === 0) break;
-        const next = ready.reduce((a, b) => (compare(b.rows[b.taken], a.rows[a.taken]) < 0 ? b : a));
-        rows.push({ device: next.device, row: next.rows[next.taken++] });
+        const next = ready.reduce((a, b) =>
+          compare(b.rows[b.taken].row, a.rows[a.taken].row) < 0 ? b : a,
+        );
+        rows.push(next.rows[next.taken++]);
       }
       const errors = [...(start?.errors ?? []), ...loadErrors(results, devices)];
-      const next = queues.map(({ device, taken, asOf, total }) => (
+      const next = served.map(({ device, taken, asOf, total }) => (
         { id: device.id, offset: startOf(device).offset + taken, asOf, total }
       ));
-      pages[page + 1] = { devices: new Map(next.map((d) => [d.id, d])), errors };
+      const nextLocal = localStart + held.taken;
+      pages[page + 1] = { devices: new Map(next.map((d) => [d.id, d])), local: nextLocal, errors };
       setLoaded({
         id,
         scope: scopeKey,
         page,
         rows,
-        total: next.reduce((sum, d) => sum + d.total, 0),
-        hasMore: next.some((d) => d.offset < d.total),
-        asOf: { ...kept, ...Object.fromEntries(next.map((d) => [d.id, d.asOf])) },
+        total: next.reduce((sum, d) => sum + d.total, local.length),
+        hasMore: nextLocal < local.length || next.some((d) => d.offset < d.total),
         errors,
       });
     });
@@ -162,9 +167,7 @@ export function usePages<T>({
   }, [scopeKey, listKey, id, page, reloadKey]);
 
   const shown =
-    loaded?.scope === scopeKey
-      ? loaded
-      : { id, page, rows: [], total: 0, hasMore: false, asOf: null, errors: [] };
+    loaded?.scope === scopeKey ? loaded : { id, page, rows: [], total: 0, hasMore: false, errors: [] };
   return {
     ...shown,
     loading: scopeKey !== null && loaded?.id !== id,

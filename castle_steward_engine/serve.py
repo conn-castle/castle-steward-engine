@@ -17,12 +17,20 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -221,7 +229,7 @@ class WaitsResponse(_Response):
 class StatsResponse(_Response):
     stats: list[JobStats]
     total: int  # every matching job
-    as_of: datetime  # send it back for the next pages and the totals, so later changes do not show
+    as_of: datetime  # send it back for the next pages, so later changes do not shift them
 
 
 class LauncherResponse(_Response):
@@ -305,14 +313,18 @@ class _StatsSummaryQuery(BaseModel):
 
 
 class _StatsQuery(_StatsSummaryQuery):
-    # `as_of` cannot give an open job's earlier `updated_at`.
-    sort: Literal[
-        JobSort.CREATED, JobSort.COST, JobSort.ENGINE_TIME, JobSort.HUMAN_WAIT, JobSort.RATING
-    ] = JobSort.CREATED
+    ended: bool | None = None
+    sort: JobSort = JobSort.CREATED
     descending: bool = True
     rating_kind: str | None = None  # the evaluations that `sort=rating` averages
     limit: int | None = Field(default=None, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _sort_final_values(self) -> Self:
+        if self.sort != JobSort.CREATED and not self.ended:
+            raise ValueError(f"sort={self.sort} needs ended=true, since unfinished jobs change")
+        return self
 
 
 class _JobEventsQuery(BaseModel):

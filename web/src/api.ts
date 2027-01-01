@@ -119,23 +119,34 @@ function withQuery(path: string, params: Record<string, string | number | boolea
 async function fetchJobs(
   baseUrl: string,
   params: Parameters<typeof withQuery>[1],
+  { offset, limit, asOf }: Omit<PageRequest, "signal">,
   signal?: AbortSignal,
-) {
-  return api<JobsResponse>("GET", withQuery("/api/jobs", params), undefined, baseUrl, signal);
+): Promise<ServerPage<JobSummary>> {
+  const path = withQuery("/api/jobs", { ...params, as_of: asOf, offset, limit });
+  const res = await api<JobsResponse>("GET", path, undefined, baseUrl, signal);
+  return { rows: res.jobs, total: res.total ?? 0, asOf: res.as_of };
 }
 
-/** Every matching job as of the first page, whose total lets the rest load together. */
+/** Every matching row as of the first page, whose total lets the rest load together. */
+async function fetchAll<T>(
+  load: (page: Omit<PageRequest, "signal">) => Promise<ServerPage<T>>,
+): Promise<{ rows: T[]; asOf: string }> {
+  const limit = MAX_PAGE_SIZE;
+  const first = await load({ offset: 0, limit, asOf: null });
+  const offsets: number[] = [];
+  for (let n = limit; n < first.total; n += limit) offsets.push(n);
+  const rest = await Promise.all(
+    offsets.map((offset) => load({ offset, limit, asOf: first.asOf })),
+  );
+  return { rows: [first, ...rest].flatMap((page) => page.rows), asOf: first.asOf };
+}
+
 async function fetchAllJobs(
   baseUrl: string,
   params: Parameters<typeof withQuery>[1],
 ): Promise<JobSummary[]> {
-  const load = (offset: number, asOf: string | null) =>
-    fetchJobs(baseUrl, { ...params, as_of: asOf, limit: MAX_PAGE_SIZE, offset });
-  const first = await load(0, null);
-  const offsets: number[] = [];
-  for (let n = MAX_PAGE_SIZE; n < (first.total ?? 0); n += MAX_PAGE_SIZE) offsets.push(n);
-  const rest = await Promise.all(offsets.map((offset) => load(offset, first.as_of)));
-  return [first, ...rest].flatMap((page) => page.jobs);
+  const { rows } = await fetchAll((page) => fetchJobs(baseUrl, params, page));
+  return rows;
 }
 
 export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
@@ -147,12 +158,11 @@ export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
 export async function fetchEndedJobs(
   baseUrl: string,
   query: HistoryQuery,
-  { signal, asOf, offset, limit }: PageRequest,
+  page: PageRequest,
 ): Promise<ServerPage<JobSummary>> {
   // A sleeping peer can look live while never answering. Do not let it hold up the others.
-  const limited = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-  const res = await fetchJobs(baseUrl, { ended: true, as_of: asOf, ...query, offset, limit }, limited);
-  return { rows: res.jobs, total: res.total ?? 0, asOf: res.as_of };
+  const limited = AbortSignal.any([page.signal, AbortSignal.timeout(5000)]);
+  return fetchJobs(baseUrl, { ended: true, ...query }, page, limited);
 }
 
 /** The job's parent and children. */
@@ -306,6 +316,7 @@ export const RETROSPECTIVE = "pr_retrospective";
 
 export type StatsScope = { group: string | null; since: string | null; search: string | null };
 
+/** Totals for the jobs that had ended by `asOf`. */
 export function fetchStatsSummary(
   baseUrl: string,
   scope: StatsScope,
@@ -316,9 +327,9 @@ export function fetchStatsSummary(
   return api("GET", path, undefined, baseUrl, signal);
 }
 
-export async function fetchStats(
+async function fetchStats(
   baseUrl: string,
-  query: StatsScope & StatsOrder,
+  query: Partial<StatsScope & StatsOrder> & { ended: boolean },
   { signal, asOf, offset, limit }: PageRequest,
 ): Promise<ServerPage<JobStats>> {
   const path = withQuery("/api/stats", {
@@ -339,6 +350,18 @@ export async function fetchStats(
   });
   return { rows, total: res.total, asOf: res.as_of };
 }
+
+export const fetchEndedStats = (
+  baseUrl: string,
+  query: StatsScope & StatsOrder,
+  page: PageRequest,
+) => fetchStats(baseUrl, { ended: true, ...query }, page);
+
+export const fetchUnfinishedStats = (
+  baseUrl: string,
+  scope: Omit<StatsScope, "search">,
+  signal: AbortSignal,
+) => fetchAll((page) => fetchStats(baseUrl, { ended: false, ...scope }, { ...page, signal }));
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

@@ -167,7 +167,7 @@ export function isInView(job: JobSummary, { scope, groupTab }: ViewFilterState):
 }
 
 /** Match like the server's `search`: every word is in a shown field or starts the job ID. */
-function matchesSearch(job: JobSummary, search: string): boolean {
+export function matchesSearch(job: JobSummary, search: string): boolean {
   const fields = [job.title ?? "", job.group, job.workflow].map((text) => text.toLowerCase());
   const id = job.job_id.replaceAll("-", "");
   return search.toLowerCase().split(/\s+/).every((word) =>

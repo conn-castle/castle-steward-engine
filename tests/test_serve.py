@@ -352,13 +352,17 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
         assert client.get("/api/stats?since=yesterday").status_code == 422
 
         assert len(_stats(limit="1")) == 1 and _stats(limit="1", offset="1") == []
-        assert len(_stats(search="ALPHA", sort="cost", descending="false")) == 1
+        assert len(_stats(search="ALPHA", descending="false")) == 1
+        assert client.get("/api/stats?sort=cost").status_code == 422  # unfinished jobs still change
         page = client.get("/api/stats?search=alpha&offset=1").json()
         assert (page["stats"], page["total"]) == ([], 1)
         assert client.get("/api/stats/summary?search=beta").json()["phases"] == []
         assert client.get("/api/stats?limit=501").status_code == 422
+        assert client.get("/api/stats/summary?group=grp").json()["phases"] == []
+        sup.engine.abandon(job_id)
+        assert len(_stats(ended="true", sort="cost")) == 1
         summary = client.get("/api/stats/summary?group=grp").json()
-        assert summary["phases"] == [{"phase": "waiting", "jobs": 1, "flags": {}}]
+        assert summary["phases"] == [{"phase": "abandoned", "jobs": 1, "flags": {}}]
         assert client.get("/api/stats/summary?group=other").json()["phases"] == []
         assert client.get("/api/stats/summary?limit=1").status_code == 422
 
@@ -396,7 +400,7 @@ def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
             assert client.get(path).json()["total"] == now
         assert _ids(f"ended=false&as_of={as_of}") == [open_id]
         totals = client.get(f"/api/stats/summary?as_of={as_of}").json()
-        assert sum(phase["jobs"] for phase in totals["phases"]) == 2
+        assert sum(phase["jobs"] for phase in totals["phases"]) == 1
 
 
 @pytest.mark.usefixtures("isolate_git_env")

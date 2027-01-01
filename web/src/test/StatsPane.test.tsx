@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { type CodingWorkflowStats, parseCodingStats } from "../api";
 import { App } from "../App";
 import { StatsPane } from "../components/StatsPane";
+import { TERMINAL } from "../format";
 import { getDetailScrollContainer } from "../components/Timeline";
 import type { JobStats, Phase, StatsSummary } from "../types";
 import { makeWaitJob, makeLocalDevice, jobSummaryDefaults } from "./fixtures";
@@ -15,6 +16,7 @@ const noTotals: StatsSummary = {
 };
 
 describe("Statistics pane", () => {
+  const counts = () => [...document.querySelectorAll(".stats-count")].map((c) => c.textContent);
   const rating = (model: string, n: number) => ({
     kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
     agent: "agent", model, reasoning_effort: "medium", created_at: "2026-01-01T00:00:00Z",
@@ -36,25 +38,28 @@ describe("Statistics pane", () => {
     const job = { ...makeWaitJob(), title: "Local job", evaluations: [], workflow_stats: null,
       engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
     vi.stubGlobal("fetch", async (url: string) => {
-      const { origin, pathname } = new URL(url, location.origin);
+      const { origin, pathname, searchParams } = new URL(url, location.origin);
       if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
+      if (searchParams.get("ended") === "true") return jsonResponse({ stats: [], total: 0, as_of: job.created_at });
       return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job], total: 1, as_of: job.created_at });
     });
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
-    expect(screen.getByText("Local job")).toBeTruthy();
+    await screen.findByText("Local job");
     expect((await screen.findByText("Avg Retro")).nextElementSibling?.textContent).toBe("—");
   });
 
   it("pages, sorts and searches every job, merging devices in the chosen order", async () => {
-    const row = (job_id: string, cost_usd: number | null): JobStats => ({
+    const row = (job_id: string, cost_usd: number | null, ended_at: string | null = "2026-01-01T00:00:01Z"): JobStats => ({
       ...jobSummaryDefaults, ...makeWaitJob(), job_id, title: job_id, cost_usd, evaluations: [], workflow_stats: null,
+      ended_at, phase: ended_at ? "completed" : "running",
       engine_seconds: 0, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0,
     });
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
     // Each server already returns its rows in the requested order, as of the requested time.
+    const running = row("running", 97.5, null);
     const byCost = {
-      local: [...Array.from({ length: 60 }, (_, n) => row(`local-${n}`, 100 - n)), row("local-free", null)],
+      local: [...Array.from({ length: 60 }, (_, n) => row(`local-${n}`, 100 - n)), row("local-free", null), running],
       peer: [row("peer-a", 95.5), row("peer-b", 42.5), row("peer-free", null)],
     };
     const urls: URL[] = [];
@@ -64,27 +69,31 @@ describe("Statistics pane", () => {
       urls.push(url);
       const as_of = url.searchParams.get("as_of") ?? now;
       const rows = (url.origin === peer.baseUrl ? byCost.peer : byCost.local).filter((r) => r.created_at < as_of);
+      const ended = rows.filter((r) => r.ended_at && r.ended_at < as_of);
       if (url.pathname === "/api/stats/summary") {
-        return jsonResponse({ ...noTotals, phases: [{ phase: "completed", jobs: rows.length, flags: {} }] });
+        return jsonResponse({ ...noTotals, phases: [{ phase: "completed", jobs: ended.length, flags: {} }] });
       }
+      const matching = url.searchParams.get("ended") === "true" ? ended : rows.filter((r) => !ended.includes(r));
       const offset = Number(url.searchParams.get("offset"));
-      return jsonResponse({ stats: rows.slice(offset, offset + 50), total: rows.length, as_of });
+      return jsonResponse({ stats: matching.slice(offset, offset + 50), total: matching.length, as_of });
     });
     render(<StatsPane devices={[makeLocalDevice(), peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     const titles = () => screen.queryAllByRole("link").map((a) => a.textContent);
-    await screen.findByText("1–50 of 64");
-    // Jobs created while the pane is open stay out of both its rows and its totals.
-    byCost.local.unshift({ ...row("local-new", 200), created_at: now });
+    await screen.findByText("1–50 of 65");
+    // Jobs that start, change or finish while the pane is open change neither its rows nor its totals.
+    byCost.local.unshift({ ...row("new", 200, null), created_at: now });
+    Object.assign(running, { cost_usd: 500, phase: "completed", ended_at: now });
     now = "2026-01-03T00:00:00Z";
     fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
-    await waitFor(() => expect(titles().slice(4, 7)).toEqual(["local-4", "peer-a", "local-5"]));
+    await waitFor(() => expect(titles().slice(2, 8)).toEqual(["local-2", "running", "local-3", "local-4", "peer-a", "local-5"]));
     expect(screen.getByRole("button", { name: "Sort by cost" }).closest("th")!.ariaSort).toBe("descending");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    await screen.findByText("51–64 of 64");
+    await screen.findByText("51–65 of 65");
     expect(titles()).toEqual([
-      ...Array.from({ length: 9 }, (_, n) => `local-${49 + n}`), "peer-b", "local-58", "local-59", "local-free", "peer-free",
+      ...Array.from({ length: 10 }, (_, n) => `local-${48 + n}`), "peer-b", "local-58", "local-59", "local-free", "peer-free",
     ]);
-    expect(screen.getByText("Jobs", { selector: ".stat-tile *" }).nextElementSibling?.textContent).toBe("64");
+    expect(screen.getByText("Jobs", { selector: ".stat-tile *" }).nextElementSibling?.textContent).toBe("65");
+    expect(counts()).toEqual(["Completed64", "Merged with issue0", "Failed0", "Abandoned0", "Ongoing1"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
     await waitFor(() => expect(urls.at(-1)!.search).toMatch(/sort=cost&descending=false&.*offset=0/));
@@ -93,7 +102,7 @@ describe("Statistics pane", () => {
       .toEqual(["/api/stats", "/api/stats", "/api/stats/summary", "/api/stats/summary"]));
     // The server rejects any other parameter.
     expect([...new Set(urls.flatMap((u) => [...u.searchParams.keys()]))].sort())
-      .toEqual(["as_of", "descending", "limit", "offset", "search", "sort"]);
+      .toEqual(["as_of", "descending", "ended", "limit", "offset", "search", "sort"]);
   });
 
   it("accepts stats serialized by the coding plugin", () => {
@@ -138,15 +147,12 @@ describe("Statistics pane", () => {
       workflow_stats: ws,
       evaluations: [],
     });
-    // The totals cover jobs that are not on this page.
+    // The server totals every ended job, including those not on this page.
     const totals: StatsSummary = {
       cost_usd: 99.5, engine_seconds: 7200, human_wait_seconds: 60,
       phases: [
         { phase: "completed", jobs: 900, flags: {} },
-        { phase: "failed", jobs: 3, flags: { pr_merged: 1 } },
         { phase: "abandoned", jobs: 5, flags: { pr_merged: 2 } },
-        { phase: "running", jobs: 1, flags: { pr_merged: 1 } },
-        { phase: "waiting", jobs: 1, flags: {} },
       ],
       evaluations: [{ kind: "pr_retrospective", average: 7.42, jobs: 800 }, { kind: "other", average: 1, jobs: 9 }],
     };
@@ -171,7 +177,8 @@ describe("Statistics pane", () => {
           if (failStats) return jsonResponse({ error: "boom" }, 500);
           if (url.startsWith("/api/stats/summary")) return jsonResponse(url.includes("since=") ? noTotals : totals);
           statsUrls.push(url);
-          return jsonResponse({ stats: stats.toReversed(), total: stats.length, as_of: "2026-01-09T00:00:00Z" });
+          const found = stats.toReversed().filter(({ phase }) => TERMINAL.has(phase) === url.includes("ended=true"));
+          return jsonResponse({ stats: found, total: found.length, as_of: "2026-01-09T00:00:00Z" });
         }
         const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
         if (job) return jsonResponse({ ...job, pending_waits: [] });
@@ -192,7 +199,10 @@ describe("Statistics pane", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
-    expect(statsUrls).toEqual(["/api/stats?sort=created&descending=true&offset=0&limit=50"]);
+    expect(statsUrls).toEqual([
+      "/api/stats?ended=false&offset=0&limit=500",
+      "/api/stats?ended=true&sort=created&descending=true&as_of=2026-01-09T00%3A00%3A00Z&offset=0&limit=50",
+    ]);
 
     const [custom, ...rows] = screen.getAllByRole("row").slice(1);
     expect(within(custom).getByRole("img").getAttribute("aria-label")).toBe("Merged with issue");
@@ -200,10 +210,9 @@ describe("Statistics pane", () => {
       "Ongoing", "Abandoned", "Failed", "Merged with issue", "Completed",
     ]);
     await screen.findByText("Avg Retro");
-    const counts = [...document.querySelectorAll(".stats-count")].map((c) => c.textContent);
-    expect(counts).toEqual(["Completed900", "Merged with issue3", "Failed2", "Abandoned3", "Ongoing2"]);
+    expect(counts()).toEqual(["Completed900", "Merged with issue4", "Failed1", "Abandoned3", "Ongoing1"]);
     const tiles = [...document.querySelectorAll(".stat-tile-value")].map((t) => t.textContent);
-    expect(tiles).toEqual(["910", "$99.50", "7.4 (N=800)", "2h", "1m"]);
+    expect(tiles).toEqual(["909", "$99.50", "7.4 (N=801)", "2h 8m", "4h 1m"]);
 
     const shipped = rows[4];
     const title = within(shipped).getByRole("link", { name: "Shipped" });
@@ -233,7 +242,7 @@ describe("Statistics pane", () => {
     expect(within(rows[0]).getByText("Unrecognized stats")).toBeTruthy();
 
     fireEvent.click(within(screen.getByLabelText("Scopes and groups")).getByRole("button", { name: /repo-a/ }));
-    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a&sort=created&descending=true&offset=0&limit=50"));
+    await waitFor(() => expect(statsUrls.at(-1)).toContain("/api/stats?ended=true&group=repo-a&sort="));
     fireEvent.click(await screen.findByRole("button", { name: "24h" }));
     await waitFor(() => expect(statsUrls.at(-1)).toContain("since="));
     const params = new URL(statsUrls.at(-1)!, "http://x").searchParams;
@@ -241,7 +250,7 @@ describe("Statistics pane", () => {
     expect(params.get("since")).toMatch(/Z$/);
     expect(Math.abs(Date.now() - 24 * 3_600_000 - Date.parse(params.get("since")!))).toBeLessThan(60_000);
 
-    await waitFor(() => expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—"));
+    await waitFor(() => expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("6.0 (N=1)"));
     failStats = true;
     fireEvent.click(screen.getByRole("button", { name: "7d" }));
     expect((await screen.findByRole("alert")).textContent).toContain("Could not load jobs from Local");

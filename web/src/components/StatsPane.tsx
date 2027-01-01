@@ -1,8 +1,9 @@
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CodingWorkflowStats,
-  fetchStats,
+  fetchEndedStats,
   fetchStatsSummary,
+  fetchUnfinishedStats,
   parseCodingStats,
   RETROSPECTIVE,
   type StatsScope,
@@ -20,7 +21,8 @@ import {
   type StatsStatus,
   statsStatus,
 } from "../format";
-import { compareBy, loadErrors, useDebounced, usePages } from "../hooks/usePages";
+import { matchesSearch } from "../hooks/useDevices";
+import { compareBy, type DeviceRow, loadErrors, useDebounced, usePages } from "../hooks/usePages";
 import type { JobStats, StatsSummary } from "../types";
 import type { DeviceInfo, StatsOrder } from "../view-types";
 import { PagedList, PrLink, SearchBox, WarnIcon } from "./Shared";
@@ -49,6 +51,10 @@ function retrospective(job: JobStats) {
     .map((e) => ({ ...e, average: mean(Object.values(e.scores)) }));
   return ratings.length ? { ratings, average: mean(ratings.map((r) => r.average)) } : null;
 }
+
+/** The server's totals count this same flag, whatever else the workflow reports. */
+const jobStatus = (job: JobStats) =>
+  statsStatus(job.phase, job.workflow_stats?.pr_merged === true);
 
 const SORT_VALUES: Record<StatsOrder["sort"], (job: JobStats) => number | string | null> = {
   created: (job) => job.created_at,
@@ -271,7 +277,8 @@ const StatsTable = memo(function StatsTable({
   );
 });
 
-function totalStats(summaries: StatsSummary[]) {
+/** Add the ended jobs' totals from each device to the unfinished jobs listed here. */
+function totalStats(summaries: StatsSummary[], unfinished: JobStats[]) {
   const statuses = new Map<StatsStatus, number>();
   const count = (status: StatsStatus, jobs: number) =>
     statuses.set(status, (statuses.get(status) ?? 0) + jobs);
@@ -280,51 +287,98 @@ function totalStats(summaries: StatsSummary[]) {
     count(statsStatus(phase, true), merged);
     count(statsStatus(phase, false), jobs - merged);
   }
-  const costs = summaries.flatMap((s) => s.cost_usd ?? []);
-  const retros = summaries.flatMap((s) => s.evaluations).filter((e) => e.kind === RETROSPECTIVE);
+  for (const job of unfinished) count(jobStatus(job), 1);
+  const costs = [...summaries, ...unfinished].flatMap((s) => s.cost_usd ?? []);
+  const retros = [
+    ...summaries.flatMap((s) => s.evaluations).filter((e) => e.kind === RETROSPECTIVE),
+    ...unfinished.flatMap((job) => retrospective(job) ?? []).map(({ average }) => ({ average, jobs: 1 })),
+  ];
   const rated = sum(retros.map((e) => e.jobs));
   const retro = sum(retros.map((e) => e.average * e.jobs)) / rated;
+  const times = [...summaries, ...unfinished];
   const tiles = [
     ["Jobs", String(sum([...statuses.values()]))],
     ["Cost", formatCost(costs.length ? sum(costs) : null)],
     ["Avg Retro", rated ? `${retro.toFixed(1)} (N=${rated})` : DASH],
-    ["Engine time", formatSeconds(sum(summaries.map((s) => s.engine_seconds)))],
-    ["Human wait", formatSeconds(sum(summaries.map((s) => s.human_wait_seconds)))],
+    ["Engine time", formatSeconds(sum(times.map((s) => s.engine_seconds)))],
+    ["Human wait", formatSeconds(sum(times.map((s) => s.human_wait_seconds)))],
   ] as const;
   return { statuses, tiles };
 }
 
-/** Totals for every job in scope, added up across devices as of the time their rows describe. */
-function useTotals(devices: DeviceInfo[], scope: StatsScope, asOf: Record<string, string> | null) {
-  const [loaded, setLoaded] = useState<{ key: string; summaries: StatsSummary[]; errors: string[] } | null>(null);
+/** Unfinished jobs as they were when Statistics opened, and the time that was on each device. */
+interface Unfinished {
+  key: string;
+  asOf: Record<string, string>;
+  rows: DeviceRow<JobStats>[];
+  errors: string[];
+}
+
+/**
+ * Load every unfinished job in scope once. Their values keep changing, so paging them on the server
+ * would repeat or skip rows. Ended jobs never change, so only those are paged and totalled there.
+ */
+function useUnfinished(devices: DeviceInfo[], group: string | null, since: string | null) {
+  const [loaded, setLoaded] = useState<Unfinished | null>(null);
   // Device objects are replaced on every live refresh; refetch only when the set changes.
-  const key = JSON.stringify([asOf, scope]);
-  const latestRef = useRef({ devices, scope });
-  latestRef.current = { devices, scope };
+  const key = JSON.stringify([group, since, devices.map((d) => d.id)]);
+  const devicesRef = useRef(devices);
+  devicesRef.current = devices;
   useEffect(() => {
-    if (!asOf) return;
-    const { scope } = latestRef.current;
-    const devices = latestRef.current.devices.filter((d) => d.id in asOf);
+    const devices = devicesRef.current;
     const controller = new AbortController();
     void Promise.allSettled(
-      devices.map((device) =>
-        fetchStatsSummary(device.baseUrl, scope, asOf[device.id], controller.signal),
+      devices.map((d) => fetchUnfinishedStats(d.baseUrl, { group, since }, controller.signal)),
+    ).then((results) => {
+      if (controller.signal.aborted) return;
+      const next: Unfinished = { key, asOf: {}, rows: [], errors: loadErrors(results, devices) };
+      results.forEach((res, n) => {
+        if (res.status === "rejected") return;
+        next.asOf[devices[n].id] = res.value.asOf;
+        for (const row of res.value.rows) next.rows.push({ device: devices[n], row });
+      });
+      setLoaded(next);
+    });
+    return () => controller.abort();
+  }, [key]);
+  return loaded?.key === key ? loaded : null;
+}
+
+/** Totals for every job in scope, added up across devices once `unfinished` has loaded. */
+function useTotals(
+  devices: DeviceInfo[],
+  scope: StatsScope,
+  unfinished: Unfinished | null,
+  rows: DeviceRow<JobStats>[],
+) {
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    shown: ReturnType<typeof totalStats> | null;
+    errors: string[];
+  } | null>(null);
+  const key = JSON.stringify([unfinished?.asOf, scope]);
+  const latestRef = useRef({ devices, scope, rows });
+  latestRef.current = { devices, scope, rows };
+  useEffect(() => {
+    if (!unfinished) return;
+    const { devices, scope, rows } = latestRef.current;
+    const controller = new AbortController();
+    void Promise.allSettled(
+      devices.map((d) =>
+        fetchStatsSummary(d.baseUrl, scope, unfinished.asOf[d.id], controller.signal),
       ),
     ).then((results) => {
       if (controller.signal.aborted) return;
+      const summaries = results.flatMap((res) => (res.status === "fulfilled" ? [res.value] : []));
       setLoaded({
         key,
-        summaries: results.flatMap((res) => (res.status === "fulfilled" ? [res.value] : [])),
+        shown: summaries.length ? totalStats(summaries, rows.map(({ row }) => row)) : null,
         errors: loadErrors(results, devices),
       });
     });
     return () => controller.abort();
   }, [key]);
-  const shown = useMemo(
-    () => (loaded?.summaries.length ? totalStats(loaded.summaries) : null),
-    [loaded],
-  );
-  return { shown, loading: loaded?.key !== key, errors: loaded?.errors ?? [] };
+  return { shown: loaded?.shown ?? null, loading: loaded?.key !== key, errors: loaded?.errors ?? [] };
 }
 
 export function StatsPane({
@@ -359,15 +413,31 @@ export function StatsPane({
     [],
   );
 
+  const unfinished = useUnfinished(devices, group, since);
+  const compare = useMemo(() => compareBy(SORT_VALUES[order.sort], order.descending), [order]);
+  const unfinishedRows = useMemo(
+    () =>
+      (unfinished?.rows ?? [])
+        .filter(({ row }) => matchesSearch(row, search ?? ""))
+        .sort((a, b) => compare(a.row, b.row)),
+    [unfinished, search, compare],
+  );
+  const loadedDevices = devices.filter((d) => unfinished && d.id in unfinished.asOf);
   const pages = usePages({
-    devices,
-    scope: JSON.stringify([group, since]),
+    devices: loadedDevices,
+    scope: unfinished && JSON.stringify([group, since, unfinished.asOf]),
     query: JSON.stringify([search, order]),
+    local: unfinishedRows,
     fetchPage: (device, page) =>
-      fetchStats(device.baseUrl, { group, since, search, ...order }, page),
-    compare: compareBy(SORT_VALUES[order.sort], order.descending),
+      fetchEndedStats(
+        device.baseUrl,
+        { group, since, search, ...order },
+        { ...page, asOf: unfinished!.asOf[device.id] },
+      ),
+    compare,
   });
-  const totals = useTotals(devices, { group, since, search }, pages.asOf);
+  const totals = useTotals(loadedDevices, { group, since, search }, unfinished, unfinishedRows);
+  const loading = !unfinished || pages.loading;
   const rows = useMemo(
     () =>
       pages.rows.map(({ device, row: job }): StatsRow => {
@@ -377,14 +447,13 @@ export function StatsPane({
           job,
           coding,
           retro: retrospective(job),
-          // The totals count this same field, whatever else the workflow reports.
-          status: statsStatus(job.phase, job.workflow_stats?.pr_merged === true),
+          status: jobStatus(job),
         };
       }),
     [pages.rows],
   );
   // A device that is failing usually fails both requests the same way.
-  const errors = [...new Set([...pages.errors, ...totals.errors])];
+  const errors = [...new Set([...(unfinished?.errors ?? []), ...pages.errors, ...totals.errors])];
 
   return (
     <section className="detail-pane" aria-label="Statistics">
@@ -445,7 +514,7 @@ export function StatsPane({
               </div>
             </div>
           )}
-          <PagedList className="stats-scroll" pages={{ ...pages, errors }}>
+          <PagedList className="stats-scroll" pages={{ ...pages, loading, errors }}>
             {rows.length > 0 ? (
               <StatsTable
                 rows={rows}
@@ -454,7 +523,7 @@ export function StatsPane({
                 onSort={sortBy}
                 onSelectJob={selectJob}
               />
-            ) : pages.loading ? (
+            ) : loading ? (
               <div className="empty-detail">Loading statistics…</div>
             ) : (
               errors.length === 0 && (
