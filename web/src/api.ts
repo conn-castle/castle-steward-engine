@@ -266,7 +266,16 @@ export async function fetchStats(
     if (!Array.isArray(evaluations) || !evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
-    return { ...job, evaluations };
+    const { triage_follow_up_ids = [], is_triage_follow_up = false } = job;
+    if (
+      !Array.isArray(triage_follow_up_ids) ||
+      !triage_follow_up_ids.every((id) => typeof id === "string") ||
+      typeof is_triage_follow_up !== "boolean" ||
+      (is_triage_follow_up && typeof job.parent_job_id !== "string")
+    ) {
+      throw new Error("Malformed /api/stats triage links");
+    }
+    return { ...job, evaluations, triage_follow_up_ids, is_triage_follow_up };
   });
 }
 

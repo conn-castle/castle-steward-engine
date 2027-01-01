@@ -1354,6 +1354,7 @@ def test_spawn_node_does_not_block_parent_and_rejects_inconsistent_replays(
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
         children.sort(key=lambda c: c.title or "")
         assert [c.title for c in children] == names
+        assert not any(r.is_triage_follow_up or r.triage_follow_up_ids for r in sup.engine.stats())
         assert all(c.phase == Phase.QUEUED for c in children)
         assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
         assert done.phase == Phase.COMPLETED and done.state is not None

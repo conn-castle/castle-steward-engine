@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
+from uuid import UUID
 
 from pydantic import Field, JsonValue
 
@@ -42,6 +43,8 @@ class JobStats(JobSummary):
     """One job's row in the statistics dashboard."""
 
     evaluations: list[EvaluationStats]
+    is_triage_follow_up: bool
+    triage_follow_up_ids: tuple[UUID, ...]
     engine_seconds: float = Field(ge=0.0)
     human_wait_seconds: float = Field(ge=0.0)
     planned_wait_count: int = Field(ge=0)
@@ -97,6 +100,8 @@ def derive_job_stats(
     events: Iterable[RunEvent],
     *,
     now: datetime,
+    is_triage_follow_up: bool = False,
+    triage_follow_up_ids: tuple[UUID, ...] = (),
     evaluations: list[EvaluationStats] | None = None,
     workflow_stats: dict[str, JsonValue] | None = None,
 ) -> JobStats:
@@ -124,6 +129,8 @@ def derive_job_stats(
     return JobStats(
         **dict(job),
         evaluations=evaluations or [],
+        is_triage_follow_up=is_triage_follow_up,
+        triage_follow_up_ids=triage_follow_up_ids,
         engine_seconds=clock.engine_seconds,
         human_wait_seconds=clock.human_wait_seconds,
         planned_wait_count=len(clock.wait_is_escalation) - escalations,

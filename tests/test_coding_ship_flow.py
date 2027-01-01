@@ -1806,6 +1806,10 @@ def test_post_merge_triage_auto_spawn_and_human_wait(
         children = [j for j in eng.list_jobs() if j.parent_job_id == jid]
         assert len(children) == 1 and children[0].workflow == "code-and-ship"
         assert children[0].phase == "queued" and children[0].title == "Guard nil input"
+        (parent,) = eng.stats(workflow="ship")
+        (child,) = eng.stats(workflow="code-and-ship")
+        assert parent.triage_follow_up_ids == (child.job_id,) and not parent.is_triage_follow_up
+        assert child.is_triage_follow_up and child.parent_job_id == jid
         child_input = cast(dict[str, Any], eng.inspect(children[0].job_id).input)
         assert Path(child_input["checkout"]).resolve() == (auto_dir / "repo-main").resolve()
         assert child_input["base_branch"] == "release/v2"

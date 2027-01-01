@@ -603,6 +603,26 @@ class Store:
                 )
             session.commit()
 
+    def triage_follow_ups(self, parent_ids: Collection[UUID]) -> dict[UUID, list[UUID]]:
+        """The ship stage's only nonblocking code-and-ship spawn is post-merge triage."""
+        parent = aliased(JobRecord)
+        stmt = (
+            select(parent.job_id, JobRecord.job_id)
+            .join(JobRecord, col(JobRecord.parent_job_id) == parent.job_id)
+            .where(
+                col(parent.job_id).in_(parent_ids),
+                col(parent.workflow).in_(("ship", "code-and-ship", "cleanup-task")),
+                JobRecord.workflow == "code-and-ship",
+                col(JobRecord.parent_task_id).is_(None),
+            )
+            .order_by(col(JobRecord.created_at), col(JobRecord.job_id))
+        )
+        result: dict[UUID, list[UUID]] = {}
+        with self._read_session() as session:
+            for parent_id, child_id in session.exec(stmt):
+                result.setdefault(parent_id, []).append(child_id)
+        return result
+
     def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
         """Return one task's children in request order."""
         stmt = (

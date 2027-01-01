@@ -956,6 +956,9 @@ class Engine:
         rows: list[JobStats] = []
         for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
             job_ids = [job.job_id for job, _ in batch]
+            # Include parents outside the requested window or batch.
+            parent_ids = {job.parent_job_id for job, _ in batch if job.parent_job_id}
+            follow_ups = self.store.triage_follow_ups(parent_ids.union(job_ids))
             evaluations = self.store.list_evaluations(job_ids)
             events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
             for job, record in batch:
@@ -966,6 +969,9 @@ class Engine:
                         now=now,
                         workflow_stats=self._workflow_stats(record),
                         evaluations=evaluations.pop(job.job_id, None),
+                        is_triage_follow_up=job.parent_job_id is not None
+                        and job.job_id in follow_ups.get(job.parent_job_id, ()),
+                        triage_follow_up_ids=tuple(follow_ups.get(job.job_id, ())),
                     )
                 )
             del events, evaluations

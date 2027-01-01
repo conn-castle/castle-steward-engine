@@ -1534,6 +1534,7 @@ def test_cleanup_phases(
         assert {o.job_id for o in outcomes} == {
             j.job_id for j in sup.list_jobs() if j.parent_job_id == jid
         }
+        assert not any(r.is_triage_follow_up or r.triage_follow_up_ids for r in sup.engine.stats())
         if chosen := config.get("orchestrator"):
             planners = [c for c in al.calls if c.role != "wait_gatekeeper"]
             assert all(c.agent == AgentSpec.model_validate(chosen) for c in planners)

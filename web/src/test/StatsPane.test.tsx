@@ -39,6 +39,27 @@ describe("Statistics pane", () => {
     expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
   });
 
+  it("links only post-merge triage relatives on their own device", async () => {
+    const job = { ...makeWaitJob(), workflow_stats: null };
+    const stats = [
+      { ...job, job_id: "parent", triage_follow_up_ids: ["first", "second"] },
+      { ...job, job_id: "first", parent_job_id: "parent", is_triage_follow_up: true },
+      { ...job, job_id: "cleanup", parent_job_id: "other", workflow: "cleanup-task" },
+      { ...job, job_id: "other" },
+    ];
+    vi.stubGlobal("fetch", async () => jsonResponse({ stats }));
+    const select = vi.fn();
+    render(<StatsPane devices={[{ ...makeLocalDevice(), id: "peer" }]} group={null} onSelectJob={select} onMobileBack={vi.fn()} />);
+    const links = await screen.findAllByTitle(/post-merge triage/);
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows.map((row) => within(row).queryAllByTitle(/post-merge triage/).length)).toEqual([2, 1, 0, 0]);
+    expect(links.map((a) => a.getAttribute("href"))).toEqual(
+      ["first", "second", "parent"].map((id) => `#device=peer&job=${id}`),
+    );
+    for (const link of links) fireEvent.click(link);
+    expect(select.mock.calls).toEqual([["peer", "first"], ["peer", "second"], ["peer", "parent"]]);
+  });
+
   it("accepts stats serialized by the coding plugin", () => {
     const raw = execFileSync(resolve("../.venv/bin/python"), ["-c",
       "from castle_steward_coding.stats import CodingWorkflowStats; print(CodingWorkflowStats().model_dump_json())",
@@ -80,6 +101,8 @@ describe("Statistics pane", () => {
       escalation_wait_count: day === 1 ? 1 : 0,
       workflow_stats: ws,
       evaluations: [],
+      is_triage_follow_up: false,
+      triage_follow_up_ids: [],
     });
     // Served oldest-first; the pane must show newest-first.
     const stats = [
