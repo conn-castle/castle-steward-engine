@@ -98,7 +98,7 @@ describe("App live updates", () => {
     expect(screen.queryByText(/Filtered to step:/)).toBeNull();
 
     set(a, { ...waiting, title: "Fix login timeout" });
-    emit("turn_completed", a);
+    emit("job_title_changed", a);
     await screen.findByRole("heading", { name: "Fix login timeout" });
     expect(row("Fix login timeout")).toBeTruthy();
 

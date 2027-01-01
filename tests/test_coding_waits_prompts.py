@@ -636,9 +636,20 @@ def test_coding_label_handles_repos_worktrees_and_initial_titles(tmp_path: Path)
     wt.parent.mkdir(parents=True)
     _git(repo, "worktree", "add", "-b", "feat/wt-label", str(wt))
 
+    for workflow, fields in (
+        (CODE_WORKFLOW, {"task": "Task"}),
+        (CLEANUP_WORKFLOW, {}),
+        (SHIP_WORKFLOW, {"difficulty": "low"}),
+    ):
+        given = workflow.input(checkout=wt, title="Pinned", **fields)
+        assert workflow.resolve_label(given).title == "Pinned"
+    for invalid in ("two\nlines", "x" * 81):
+        with pytest.raises(ValidationError, match="title"):
+            CodeInput(checkout=wt, task="Task", title=invalid)
+    assert CODE_WORKFLOW.resolve_label(CodeInput(checkout=wt, task="\x1e")).title is None
     long_title = "Implement " + ("x" * 160)
     code_label = CODE_WORKFLOW.resolve_label(
-        CodeInput(task=f"\n  {long_title}  \nSecond line", checkout=wt)
+        CodeInput(task=f"\x1e\n  {long_title}  \nSecond line", checkout=wt)
     )
     assert (code_label.group, code_label.title, code_label.lock_path) == (
         "alpha-repo",

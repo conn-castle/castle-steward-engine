@@ -71,7 +71,6 @@ class NodeSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    job_title: NonBlankStr | None = None  # New plain-text job title on completion
     summary: NonBlankStr | None = None  # Short inline headline
     body: NonBlankStr | None = None  # Prose shown below the headline
     details: DetailSection | None = None
@@ -102,6 +101,11 @@ class JobCreatedEvent(EventBase):
     workflow: NonBlankStr
     group: NonBlankStr
     title: NonBlankStr | None = None
+
+
+class JobTitleChangedEvent(EventBase):
+    type: Literal["job_title_changed"] = "job_title_changed"
+    title: NonBlankStr
 
 
 class JobEvent(EventBase):
@@ -198,6 +202,7 @@ class ReplyRecordedEvent(EventBase):
 
 type RunEvent = Annotated[
     JobCreatedEvent
+    | JobTitleChangedEvent
     | JobEvent
     | JobFailedEvent
     | JobWarningEvent
@@ -232,6 +237,7 @@ __all__ = [
     "JobCreatedEvent",
     "JobEvent",
     "JobFailedEvent",
+    "JobTitleChangedEvent",
     "JobWarningEvent",
     "NodeSummary",
     "ReplyRecordedEvent",

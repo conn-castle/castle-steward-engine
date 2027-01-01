@@ -146,12 +146,11 @@ def resolve_setup(state: WorkflowState, update: dict[str, Any]) -> NodeSummary:
     )
 
 
-def coordinate(state: CodeStateBase, result: tools.CoordinateAssessment) -> NodeSummary:
+def coordinate(_state: CodeStateBase, result: tools.CoordinateAssessment) -> NodeSummary:
     return _summary(
         f"`{result.difficulty}`",
         f"`{result.branch_name}`",
         body=result.rationale,
-        job_title=result.title if state.input.title is None else None,
     )
 
 

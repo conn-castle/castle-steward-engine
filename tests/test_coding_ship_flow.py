@@ -1808,6 +1808,7 @@ def test_post_merge_triage_auto_spawn_and_human_wait(
         assert children[0].phase == "queued" and children[0].title == "Guard nil input"
         child_input = cast(dict[str, Any], eng.inspect(children[0].job_id).input)
         assert Path(child_input["checkout"]).resolve() == (auto_dir / "repo-main").resolve()
+        assert child_input["title"] == "Guard nil input"
         assert child_input["base_branch"] == "release/v2"
         assert {k: v for k, v in child_input["config"].items() if v is not None} == inputs["config"]
         assert child_input["manual_setup"] is None and "PR #91" in child_input["task"]

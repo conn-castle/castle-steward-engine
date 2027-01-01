@@ -57,9 +57,11 @@ BaseBranch = Annotated[
 STRICT_CONTEXT_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
-def short_title(text: str) -> str:
+def short_title(text: str) -> str | None:
     """Take the first line of a validated task or planned change title."""
-    title = text.splitlines()[0].strip()
+    title = next((line.strip() for line in text.splitlines() if line.strip()), None)
+    if title is None:
+        return None
     if len(title) > TITLE_LIMIT:
         return title[: TITLE_LIMIT - 1].rstrip() + "…"
     return title

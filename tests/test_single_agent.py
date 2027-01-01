@@ -25,8 +25,13 @@ from castle_steward_engine.sdk.providers import (
     ReadinessOption,
 )
 from castle_steward_engine.sdk.workflow import load_workflow
-from castle_steward_engine.testing import FakeAgentLayer, FakeTurnContext, fake_options
-from tests.coding_fakes import ASSESS_LOW, node_summaries, start_error
+from castle_steward_engine.testing import (
+    FakeAgentLayer,
+    FakeTurnContext,
+    SimulatedCrash,
+    fake_options,
+)
+from tests.coding_fakes import ASSESS_LOW, start_error
 from tests.conftest import commit as _commit
 from tests.conftest import fake_inspect, priced_agent
 from tests.conftest import init_repo as _init_repo
@@ -91,16 +96,29 @@ def test_single_agent_code_workflow_end_to_end_and_quota_gates(
             _commit(repo, "feat.py", f"v = {commits}\n", f"feat-{commits}")
             assert not ctx.call_tool("check_done", {}).is_error
 
-    al = FakeAgentLayer(workflows, handler, inspect=fake_inspect(), available_agents=_CODEX_ONLY)
+    crash = iter([True])
+    al = FakeAgentLayer(
+        workflows,
+        handler,
+        inspect=fake_inspect(),
+        available_agents=_CODEX_ONLY,
+        crash_on_wait=lambda _: next(crash, False),
+    )
     with Engine(state_dir=tmp_path / "st", agent_layer=al, workflows=workflows) as eng:
         jid = eng.start(
             "single-agent-code",
             {"task": "Add feature", "checkout": repo, "agent": AgentSpec(agent="codex")},
         ).job_id
+        with pytest.raises(SimulatedCrash):
+            eng.run(jid)
+        eng.pause(jid)
         assert eng.inspect(jid).title == "Add feature"
+        eng.resume(jid)
         st = eng.run(jid)
         assert eng.inspect(jid).title == "Add a new feature"
-        assert node_summaries(eng, jid)["coordinate"][0].job_title == "Add a new feature"
+        assert [e.title for e in eng.events(jid) if e.type == "job_title_changed"] == [
+            "Add a new feature"
+        ]
         assert st.phase == "completed" and st.state is not None
         reloaded = SingleAgentCodeState.model_validate(cast(dict[str, Any], st.state))
         assert reloaded.setup is not None and reloaded.setup.orchestrator == expected

@@ -55,9 +55,8 @@ from castle_steward_engine.sdk.events import (
     EventBase,
     JobCreatedEvent,
     JobFailedEvent,
+    JobTitleChangedEvent,
     ReplyRecordedEvent,
-    StepEvent,
-    TurnCompletedEvent,
     TurnUsage,
     WaitOpenedEvent,
     parse_run_event,
@@ -727,6 +726,19 @@ class Store:
             session.commit()
         return removed or wake
 
+    def set_job_title(self, job_id: UUID, title: str) -> None:
+        """Record the accepted title once, including on replay after a pause."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.title == title:
+                return
+            event = self._add_event(session, job_id, JobTitleChangedEvent, title=title)
+            job.title = event.title
+            job.updated_at = event.ts.isoformat()
+            session.commit()
+
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
         """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""
         resolved = str(path.resolve())
@@ -1016,16 +1028,6 @@ class Store:
         ).one()
         seq = int(latest or 0) + 1
         event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
-        if (
-            isinstance(event, (StepEvent, TurnCompletedEvent))
-            and event.summary
-            and event.summary.job_title
-        ):
-            session.exec(
-                update(JobRecord)
-                .where(col(JobRecord.job_id) == job_id)
-                .values(title=event.summary.job_title, updated_at=event.ts.isoformat())
-            )
         session.add(_event_record(event))
         return event
 
