@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
-import type { DeviceInfo, GroupTab, HistoryPage, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
-import { LoadMore, PhasePill, StatsIcon, WaitPill, WarnIcon } from "./Shared";
+import type { DeviceInfo, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
+import type { Pages } from "../hooks/usePages";
+import { PagedList, PhasePill, SearchBox, StatsIcon, WaitPill, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   attention: "Needs Attention",
@@ -15,6 +16,7 @@ export function JobList({
   scope,
   groupTab,
   sortBy,
+  search,
   filteredDevice,
   historyPages,
   selectedDeviceId,
@@ -23,25 +25,26 @@ export function JobList({
   onToggleStats,
   onSelectGroupTab,
   onSelectSort,
+  onSearch,
   onSelectJob,
-  onLoadMore,
 }: {
   jobs: JobWithDevice[];
   waitMap: OldestWaitMap;
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
+  search: string;
   filteredDevice: DeviceInfo | null;
-  /** Loaded extent per device when this view shows history. */
-  historyPages: HistoryPage[];
+  /** The pages that `jobs` come from when this view shows history. */
+  historyPages: Pages<unknown> | null;
   selectedDeviceId: string | null;
   selectedJobId: string | null;
   statsOpen: boolean;
   onToggleStats: () => void;
   onSelectGroupTab: (tab: GroupTab) => void;
   onSelectSort: (sort: SortBy) => void;
+  onSearch: (search: string) => void;
   onSelectJob: (deviceId: string, jobId: string) => void;
-  onLoadMore: () => void;
 }) {
   const [sortOpen, setSortOpen] = useState(false);
   const selectRef = useRef<HTMLDivElement>(null);
@@ -64,11 +67,59 @@ export function JobList({
     };
   }, [sortOpen]);
 
-  const loading = historyPages.some((page) => page.loading);
-  const errors = historyPages.flatMap((page) => page.error ?? []);
+  const sorts = (Object.keys(SORT_LABELS) as SortBy[]).filter((k) => !historyPages || k !== "wait_age");
+  const sort = sorts.includes(sortBy) ? sortBy : "updated";
   const isGroup = scope.startsWith("group:");
   const baseHeading = SCOPE_HEADINGS[scope] || scope.slice(6);
   const heading = filteredDevice ? `${baseHeading} · ${filteredDevice.name}` : baseHeading;
+
+  const rows = jobs.map((job) => {
+    const key = `${job._device.id}:${job.job_id}`;
+    const wait = waitMap.get(key);
+    const badge = job.phase === "waiting" && wait?.badge;
+    const ageIso = wait ? new Date(wait.timestamp).toISOString() : job.updated_at;
+    const selected =
+      job._device.id === selectedDeviceId && job.job_id === selectedJobId;
+    return (
+      <a
+        key={key}
+        href={jobHash(job._device.id, job.job_id)}
+        className={`row-item ${selected ? "selected" : ""}`}
+        onClick={(e) => {
+          if (!isPlainLeftClick(e)) return;
+          e.preventDefault();
+          onSelectJob(job._device.id, job.job_id);
+        }}
+      >
+        <div className="row-top">
+          <span className="row-group">{job.group}</span>
+          <span className={`row-age ${wait ? "urgent" : ""}`}>
+            {formatAge(ageIso)}
+          </span>
+        </div>
+        <div className="row-title">{jobTitle(job)}</div>
+        <div className="row-meta">
+          <span className="row-meta-left">
+            {badge ? <WaitPill badge={badge} /> : <PhasePill phase={job.phase} />}
+            {job.warning_count > 0 && (
+              <span
+                className="warn-pill"
+                title={`${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}`}
+              >
+                <WarnIcon /> {job.warning_count}
+              </span>
+            )}
+          </span>
+          <span className="row-meta-right">
+            {job.workflow} · {shortId(job.job_id)}
+          </span>
+        </div>
+      </a>
+    );
+  });
+  const content = rows.length > 0 ? rows : (
+    <div className="empty-list">{search.trim() ? "No jobs match this search." : "No jobs in this view."}</div>
+  );
 
   return (
     <section className="list-pane" aria-label="Job list">
@@ -118,85 +169,39 @@ export function JobList({
                 setSortOpen((v) => !v);
               }}
             >
-              <span>{SORT_LABELS[sortBy]}</span>
+              <span>{SORT_LABELS[sort]}</span>
               <span className="custom-select-caret">{"\u25BE"}</span>
             </button>
             <div className="custom-select-menu" role="listbox">
-              {(Object.entries(SORT_LABELS) as [SortBy, string][]).map(([k, lbl]) => (
+              {sorts.map((k) => (
                 <button
                   key={k}
                   type="button"
-                  className={`custom-select-opt ${sortBy === k ? "active" : ""}`}
+                  className={`custom-select-opt ${sort === k ? "active" : ""}`}
                   role="option"
-                  aria-selected={sortBy === k}
+                  aria-selected={sort === k}
                   onClick={() => {
                     onSelectSort(k);
                     setSortOpen(false);
                   }}
                 >
-                  {lbl}
+                  {SORT_LABELS[k]}
                 </button>
               ))}
             </div>
           </div>
         </div>
       </div>
-      <div className="list-scroll">
-        {jobs.length === 0 ? (
-          !loading && errors.length === 0 && <div className="empty-list">No jobs in this view.</div>
-        ) : (
-          jobs.map((job) => {
-            const key = `${job._device.id}:${job.job_id}`;
-            const wait = waitMap.get(key);
-            const badge = job.phase === "waiting" && wait?.badge;
-            const ageIso = wait ? new Date(wait.timestamp).toISOString() : job.updated_at;
-            const selected =
-              job._device.id === selectedDeviceId && job.job_id === selectedJobId;
-            return (
-              <a
-                key={key}
-                href={jobHash(job._device.id, job.job_id)}
-                className={`row-item ${selected ? "selected" : ""}`}
-                onClick={(e) => {
-                  if (!isPlainLeftClick(e)) return;
-                  e.preventDefault();
-                  onSelectJob(job._device.id, job.job_id);
-                }}
-              >
-                <div className="row-top">
-                  <span className="row-group">{job.group}</span>
-                  <span className={`row-age ${wait ? "urgent" : ""}`}>
-                    {formatAge(ageIso)}
-                  </span>
-                </div>
-                <div className="row-title">{jobTitle(job)}</div>
-                <div className="row-meta">
-                  <span className="row-meta-left">
-                    {badge ? <WaitPill badge={badge} /> : <PhasePill phase={job.phase} />}
-                    {job.warning_count > 0 && (
-                      <span
-                        className="warn-pill"
-                        title={`${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}`}
-                      >
-                        <WarnIcon /> {job.warning_count}
-                      </span>
-                    )}
-                  </span>
-                  <span className="row-meta-right">
-                    {job.workflow} · {shortId(job.job_id)}
-                  </span>
-                </div>
-              </a>
-            );
-          })
-        )}
-        <LoadMore
-          loading={loading}
-          errors={errors}
-          hasMore={historyPages.some((page) => page.oldest !== -Infinity)}
-          onLoadMore={onLoadMore}
-        />
+      <div className="list-search">
+        <SearchBox label="Search jobs" value={search} onSearch={onSearch} />
       </div>
+      {historyPages ? (
+        <PagedList className="list-scroll" pages={historyPages}>
+          {historyPages.loading || historyPages.errors.length > 0 ? rows : content}
+        </PagedList>
+      ) : (
+        <div className="list-scroll">{content}</div>
+      )}
     </section>
   );
 }

@@ -97,7 +97,7 @@ describe("App navigation and job selection", () => {
     expect(document.querySelector<HTMLDetailsElement>(".child-jobs")!.open).toBe(false);
   });
 
-  it("pages through history from several devices without loading it all or leaving gaps", async () => {
+  it("pages, searches and sorts history merged from several devices", async () => {
     const remoteUrl = "https://peer.example.ts.net";
     const ended = (n: number, title: string, minutesAgo: number) => {
       const time = new Date(Date.UTC(2026, 0, 2) - minutesAgo * 60_000).toISOString();
@@ -105,40 +105,69 @@ describe("App navigation and job selection", () => {
         phase: "completed", created_at: time, updated_at: time, ended_at: time,
       });
     };
-    const jobs = Array.from({ length: 250 }, (_, n) => ended(n, `Local ${n}`, n));
-    const old = ended(999, "Peer job", 150);
-    const { fetched, instances } = mockDashboard({
+    const jobs = Array.from({ length: 120 }, (_, n) => ended(n, `Local ${n}`, n));
+    const old = ended(999, "Peer job", 70.5);
+    const { instances } = mockDashboard({
       devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }],
       jobs,
       respond(url) {
-        if (url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) return jsonResponse({ jobs: [old] });
+        if (!url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) return undefined;
+        const query = new URL(url).searchParams;
+        const found = "Peer job".includes(query.get("search") ?? "") && query.get("offset") === "0";
+        return jsonResponse({ jobs: found ? [old] : [], total: 1 });
       },
     });
     render(<App />);
     const list = within(screen.getByRole("region", { name: "Job list" }));
-    const titles = () => list.getAllByRole("link").map((a) => a.querySelector(".row-title")!.textContent);
-    const historyCount = () => screen.getByRole("button", { name: /^History/ }).querySelector(".nav-count")!.textContent;
+    const titles = () => list.queryAllByRole("link").map((a) => a.querySelector(".row-title")!.textContent);
+    const pager = () => list.getByRole("navigation", { name: "Pages" }).querySelector("span")!.textContent;
+    const click = (name: string) => fireEvent.click(list.getByRole("button", { name }));
 
     // Nothing is open, so the dashboard falls back to history and opens its newest job.
     await screen.findByRole("heading", { name: "Local 0" });
-    await waitFor(() => expect(titles()).toHaveLength(100));
-    expect(historyCount()).toBe("250");
-    expect(titles()).not.toContain("Peer job");
-    fireEvent.click(list.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(titles()).toHaveLength(201));
-    expect(titles().slice(150, 152)).toEqual(["Local 150", "Peer job"]);
+    await waitFor(() => expect(pager()).toBe("1–50 of 121"));
+    expect(titles()).toEqual(jobs.slice(0, 50).map((j) => j.title));
+    click("Next");
+    await waitFor(() => expect(pager()).toBe("51–100 of 121"));
+    expect(titles().slice(20, 23)).toEqual(["Local 70", "Peer job", "Local 71"]);
+    click("Next");
+    await waitFor(() => expect(pager()).toBe("101–121 of 121"));
+    expect(titles()).toEqual(jobs.slice(99).map((j) => j.title));
+    expect(list.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
+    click("Previous");
+    await waitFor(() => expect(titles()[21]).toBe("Peer job"));
+    click("First");
+    await waitFor(() => expect(titles()[0]).toBe("Local 0"));
 
-    // A job that ends after its page was loaded joins the top of the list.
-    const time = "2026-01-03T00:00:00Z";
-    const done = { ...ended(500, "Just finished", 0), updated_at: time };
+    // A job that ends while its page is open joins the list.
+    const done = { ...ended(500, "Just finished", 0), updated_at: "2026-01-03T00:00:00Z" };
     jobs.unshift(done);
-    act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 9, type: "job_completed", job_id: done.job_id, ts: time })));
+    act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 9, type: "job_completed", job_id: done.job_id, ts: done.updated_at })));
     await waitFor(() => expect(titles()[0]).toBe("Just finished"));
-    expect(historyCount()).toBe("251");
-    fireEvent.click(list.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(new Set(titles()).size).toBe(252));
-    expect(list.queryByRole("button", { name: "Load more" })).toBeNull();
-    expect(fetched.filter((key) => key.startsWith("GET /api/jobs?ended=true"))).toHaveLength(3);
+
+    const search = list.getByRole("searchbox", { name: "Search jobs" });
+    fireEvent.change(search, { target: { value: "Local 11" } });
+    await waitFor(() => expect(titles()).toEqual(["Local 11", ...Array.from({ length: 10 }, (_, n) => `Local ${110 + n}`)]));
+    fireEvent.click(list.getByRole("option", { name: "Oldest first" }));
+    await waitFor(() => expect(titles()[0]).toBe("Local 119"));
+    fireEvent.change(search, { target: { value: "nothing" } });
+    await list.findByText("No jobs match this search.");
+  });
+
+  it("searches open jobs by every word or the start of the ID", async () => {
+    mockDashboard({
+      jobs: [
+        makeJob("44444444-4444-4444-8444-444444444444", "Fix login", { group: "web", phase: "failed" }),
+        makeJob("55555555-5555-4555-8555-555555555555", null, { group: "api", phase: "failed" }),
+      ],
+    });
+    render(<App />);
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    await waitFor(() => expect(list.getAllByRole("link")).toHaveLength(2));
+    for (const [text, count] of [["WEB login", 1], ["web missing", 0], ["55555555-5555", 1], [" ", 2]] as const) {
+      fireEvent.change(list.getByRole("searchbox"), { target: { value: text } });
+      expect(list.queryAllByRole("link"), text).toHaveLength(count);
+    }
   });
 
   it("toggles desktop sidebar directly and opens drawer on narrow viewports", async () => {

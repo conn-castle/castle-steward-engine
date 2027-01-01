@@ -1,4 +1,4 @@
-import type { HistoryQuery, RunEvent } from "./view-types";
+import type { HistoryQuery, RunEvent, StatsOrder } from "./view-types";
 import { SSE_TYPES } from "./format";
 import type {
   AddDeviceRequest,
@@ -89,7 +89,20 @@ export async function copyToClipboard(text: string): Promise<void> {
 }
 
 /** Rows in one page of history or statistics. */
-export const PAGE_SIZE = 100;
+export const PAGE_SIZE = 50;
+
+export interface PageRequest {
+  offset: number;
+  limit: number;
+  signal: AbortSignal;
+}
+
+export interface ServerPage<T> {
+  rows: T[];
+  /** Every matching row on the server. */
+  total: number;
+}
+
 /** The most rows the API returns at once. */
 export const MAX_PAGE_SIZE = 500;
 
@@ -99,32 +112,37 @@ function withQuery(path: string, params: Record<string, string | number | boolea
   return query ? `${path}?${query}` : path;
 }
 
-async function fetchJobs(baseUrl: string, params: Parameters<typeof withQuery>[1]) {
-  const path = withQuery("/api/jobs", params);
-  return (await api<JobsResponse>("GET", path, undefined, baseUrl)).jobs;
+async function fetchJobs(
+  baseUrl: string,
+  params: Parameters<typeof withQuery>[1],
+  signal?: AbortSignal,
+) {
+  return api<JobsResponse>("GET", withQuery("/api/jobs", params), undefined, baseUrl, signal);
 }
 
 export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
   const byId = new Map<string, JobSummary>();
   for (let offset = 0; ; offset += MAX_PAGE_SIZE) {
-    const jobs = await fetchJobs(baseUrl, { ended: false, limit: MAX_PAGE_SIZE, offset });
+    const { jobs } = await fetchJobs(baseUrl, { ended: false, limit: MAX_PAGE_SIZE, offset });
     for (const job of jobs) byId.set(job.job_id, job);
     if (jobs.length < MAX_PAGE_SIZE) return [...byId.values()];
   }
 }
 
-export function fetchEndedJobs(
+export async function fetchEndedJobs(
   baseUrl: string,
-  { group, sort }: HistoryQuery,
-  limit: number,
-  offset: number,
-): Promise<JobSummary[]> {
-  return fetchJobs(baseUrl, { ended: true, group, sort, limit, offset });
+  query: HistoryQuery,
+  { signal, ...page }: PageRequest,
+): Promise<ServerPage<JobSummary>> {
+  // A sleeping peer can look live while never answering. Do not let it hold up the others.
+  const limited = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  const res = await fetchJobs(baseUrl, { ended: true, ...query, ...page }, limited);
+  return { rows: res.jobs, total: res.total ?? res.jobs.length };
 }
 
 /** The job's parent and children. */
-export function fetchRelatedJobs(baseUrl: string, jobId: string): Promise<JobSummary[]> {
-  return fetchJobs(baseUrl, { related_to: jobId, limit: MAX_PAGE_SIZE });
+export async function fetchRelatedJobs(baseUrl: string, jobId: string): Promise<JobSummary[]> {
+  return (await fetchJobs(baseUrl, { related_to: jobId, limit: MAX_PAGE_SIZE })).jobs;
 }
 
 export async function fetchGroups(baseUrl: string): Promise<GroupSummary[]> {
@@ -268,7 +286,7 @@ export function openWaitReview(
   );
 }
 
-export type StatsScope = { group: string | null; since: string | null };
+export type StatsScope = { group: string | null; since: string | null; search: string | null };
 
 export function fetchStatsSummary(
   baseUrl: string,
@@ -280,20 +298,20 @@ export function fetchStatsSummary(
 
 export async function fetchStats(
   baseUrl: string,
-  scope: StatsScope,
-  offset: number,
-  signal: AbortSignal,
-): Promise<JobStats[]> {
-  const path = withQuery("/api/stats", { ...scope, limit: PAGE_SIZE, offset });
+  query: StatsScope & StatsOrder,
+  { signal, ...page }: PageRequest,
+): Promise<ServerPage<JobStats>> {
+  const path = withQuery("/api/stats", { ...query, ...page });
   const res = await api<StatsResponse>("GET", path, undefined, baseUrl, signal);
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
-  return res.stats.map((job) => {
+  const rows = res.stats.map((job) => {
     if (!isObj(job)) throw new Error("Malformed /api/stats row");
     if (!Array.isArray(job.evaluations) || !job.evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
     return job;
   });
+  return { rows, total: res.total };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>

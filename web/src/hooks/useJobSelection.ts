@@ -12,13 +12,14 @@ import { errorText, getReplyableWaits, jobHash, TERMINAL } from "../format";
 import type { JobStatus, ReplyRequest } from "../types";
 import {
   type DeviceInfo,
+  type JobWithDevice,
   type RunEvent,
   EMPTY_DRAFT,
   type NotFoundState,
   type ViewFilterState,
   type WaitDraft,
 } from "../view-types";
-import { buildOldestWaitMap, filterAndSortJobs, getActiveDevices, isInView, type useDevices } from "./useDevices";
+import { countEnded, getActiveDevices, isInView, type useDevices } from "./useDevices";
 import type { useResponsiveShell } from "./useResponsiveShell";
 
 export interface SelectionState {
@@ -93,11 +94,14 @@ export function useJobSelection({
   devices,
   shell,
   viewRef,
+  listJobs,
   onFallbackScope,
 }: {
   devices: ReturnType<typeof useDevices>;
   shell: ReturnType<typeof useResponsiveShell>;
   viewRef: RefObject<ViewFilterState>;
+  /** The jobs a view lists, or none while its page is loading. */
+  listJobs: (view: ViewFilterState) => JobWithDevice[];
   onFallbackScope: (nextScope: string) => void;
 }) {
   const [selection, setSelection] = useState<SelectionState>(INITIAL_SELECTION);
@@ -291,16 +295,14 @@ export function useJobSelection({
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
-    const { deviceFilter } = viewRef.current;
-    const waitMap = buildOldestWaitMap(currentDevices, deviceFilter);
-    let visible = filterAndSortJobs(currentDevices, waitMap, viewRef.current);
+    let visible = listJobs(viewRef.current);
     if (allLoaded && !asyncRef.current.bootFallbackDone) {
       asyncRef.current.bootFallbackDone = true;
       if (visible.length === 0 && viewRef.current.scope === "attention") {
-        const active = getActiveDevices(currentDevices, deviceFilter);
+        const active = getActiveDevices(currentDevices, viewRef.current.deviceFilter);
         if (active.some((d) => d.jobs.some((j) => !TERMINAL.has(j.phase)))) onFallbackScope("active");
-        else if (active.some((d) => d.groups.some((g) => g.ended_jobs > 0))) onFallbackScope("history");
-        visible = filterAndSortJobs(currentDevices, waitMap, viewRef.current);
+        else if (countEnded(active) > 0) onFallbackScope("history");
+        visible = listJobs(viewRef.current);
       }
     }
     // While devices are still loading, only a job awaiting a reply may claim the detail pane early,
@@ -330,11 +332,9 @@ export function useJobSelection({
 
   const reconcileSelectionForView = (next: ViewFilterState) => {
     const { job, deviceId } = selectionRef.current;
-    // The selected job can belong in history that is not loaded yet.
+    // The selected job can belong in history without being on the page that loads.
     if (job && (!next.deviceFilter || next.deviceFilter === deviceId) && isInView(job, next)) return;
-    const currentDevices = devices.getDevices();
-    const waitMap = buildOldestWaitMap(currentDevices, next.deviceFilter);
-    const nextVisible = filterAndSortJobs(currentDevices, waitMap, next);
+    const nextVisible = listJobs(next);
     if (nextVisible.some((j) => isSelected(j._device.id, j.job_id))) return;
     clearSelection();
     if (nextVisible.length > 0 && window.innerWidth > 860) {
@@ -525,6 +525,7 @@ export function useJobSelection({
     openingDiffJobId,
     submittingWait,
     selectJob,
+    maybeAutoSelect,
     reconcileSelectionForView,
     toggleWarnings: () => setWarningsOpen((v) => !v),
     toggleNodeFilter: (nodeName: string) =>

@@ -12,25 +12,22 @@ export type RunEvent = StoredEvent<CurrentEvent> | UnknownEvent;
 
 export type ThemeFamily = "swiss" | "classic";
 export type ColorMode = "light" | "dark";
-export type SortBy = "updated" | "created" | "wait_age";
+export type SortBy = "updated" | "created" | "oldest" | "cost" | "wait_age";
 export type GroupTab = "active" | "history";
 export type DeviceStatus = "connecting" | "live" | "reconnecting" | "offline";
 
 export type OldestWaitMap = Map<string, { timestamp: number; badge: WaitBadge | null }>;
 
-/** One server-paged list of ended jobs. */
 export interface HistoryQuery {
   group: string | null;
-  sort: "created" | "updated";
+  search: string | null;
+  sort: "created" | "updated" | "cost";
+  descending: boolean;
 }
 
-export interface HistoryPage {
-  /** Jobs loaded so far, which is the offset of the next page. */
-  loaded: number;
-  /** Sort time of the oldest loaded job: Infinity before the first page, -Infinity after the last. */
-  oldest: number;
-  loading: boolean;
-  error: string | null;
+export interface StatsOrder {
+  sort: "created" | "cost" | "engine_time" | "human_wait" | "rating";
+  descending: boolean;
 }
 
 export interface DeviceInfo {
@@ -40,11 +37,9 @@ export interface DeviceInfo {
   baseUrl: string;
   status: DeviceStatus;
   loaded: boolean;
-  /** Every open job, and only the ended jobs loaded so far. */
+  /** Every open job, and the ended jobs that this page has watched or opened. */
   jobs: JobSummary[];
   groups: GroupSummary[];
-  /** Loaded extent of each history list, by `historyKey`. */
-  history: Record<string, HistoryPage>;
   openWaits: OpenWait[];
   workflowMap: Map<string, WorkflowDescription>;
   drainingFor: string | null;
@@ -77,6 +72,7 @@ export interface ViewFilterState {
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
+  search: string;
   deviceFilter: string | null;
 }
 

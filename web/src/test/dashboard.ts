@@ -48,7 +48,7 @@ function installMockEventSource(opts: DashboardOptions) {
 interface DashboardOptions {
   devices?: Pick<DeviceSummary, "device_id" | "name" | "url">[];
   /** Served newest first, as listed. */
-  jobs?: Pick<JobStatus, "job_id" | "pending_waits" | "phase" | "group" | "parent_job_id">[];
+  jobs?: Pick<JobStatus, "job_id" | "title" | "pending_waits" | "phase" | "group" | "parent_job_id">[];
   offlineOrigin?: string;
   omitReconnectReady?: boolean;
   respond?: (url: string, method: string) => Response | Promise<Response> | undefined;
@@ -92,9 +92,11 @@ export function mockDashboard(options: DashboardOptions = {}) {
       const matching = jobs.filter((j) =>
         (!query.ended || TERMINAL.has(j.phase) === (query.ended === "true")) &&
         (!query.group || j.group === query.group) &&
+        (!query.search || Boolean(j.title?.includes(query.search))) &&
         (!query.related_to || j.parent_job_id === query.related_to || j.job_id === parentId));
+      if (query.descending === "false") matching.reverse();
       const offset = Number(query.offset ?? 0);
-      return jsonResponse({ jobs: matching.slice(offset, offset + Number(query.limit)) });
+      return jsonResponse({ jobs: matching.slice(offset, offset + Number(query.limit)), total: matching.length });
     }
     if (parsed.pathname === "/api/groups") {
       const names = [...new Set(jobs.map((j) => j.group))];

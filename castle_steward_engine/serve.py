@@ -67,7 +67,14 @@ from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.sdk.graph import WorkflowDescription
 from castle_steward_engine.sdk.waits import NonBlankStr, is_safe_artifact_name
 from castle_steward_engine.stats import JobStats
-from castle_steward_engine.status import GroupSummary, JobSort, JobSummary, OpenWait, Phase
+from castle_steward_engine.status import (
+    GroupSummary,
+    JobFilters,
+    JobSort,
+    JobSummary,
+    OpenWait,
+    Phase,
+)
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.update import (
     DEFAULT_RELEASE_URL,
@@ -188,6 +195,7 @@ class WorkflowsResponse(_Response):
 
 class JobsResponse(_Response):
     jobs: list[JobSummary]
+    total: int | None  # every matching job, or `None` when filtering by phase
     limit: int
     offset: int
 
@@ -210,6 +218,7 @@ class WaitsResponse(_Response):
 
 class StatsResponse(_Response):
     stats: list[JobStats]
+    total: int  # every matching job
 
 
 class LauncherResponse(_Response):
@@ -254,15 +263,21 @@ class UpdateCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+_SearchText = Annotated[str, Field(max_length=200)]
+
+
 class _JobsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     phase: Phase | None = None
     group: str | None = None
     workflow: str | None = None
+    search: _SearchText | None = None
     ended: bool | None = None
     related_to: UUID | None = None
-    sort: JobSort = JobSort.CREATED
+    # The other orders need activity that this endpoint does not derive.
+    sort: Literal[JobSort.CREATED, JobSort.UPDATED, JobSort.COST] = JobSort.CREATED
+    descending: bool = True
     limit: int = Field(default=100, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -279,11 +294,14 @@ class _StatsSummaryQuery(BaseModel):
 
     group: str | None = None
     workflow: str | None = None
+    search: _SearchText | None = None
     since: AwareDatetime | None = None
     until: AwareDatetime | None = None
 
 
 class _StatsQuery(_StatsSummaryQuery):
+    sort: JobSort = JobSort.CREATED
+    descending: bool = True
     limit: int | None = Field(default=None, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -586,18 +604,14 @@ class _ApiHandlers:
 
     async def get_jobs(self, request: Request) -> Response:
         query = _validate_query(_JobsQuery, request)
-        jobs = await run_in_threadpool(
-            self._supervisor.list_jobs,
-            phase=query.phase,
-            group=query.group,
-            workflow=query.workflow,
-            ended=query.ended,
-            related_to=query.related_to,
-            sort=query.sort,
-            limit=query.limit,
-            offset=query.offset,
-        )
-        return _json(JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset))
+        jobs = await run_in_threadpool(self._supervisor.list_jobs, **dict(query))
+        # Only per-job locks can tell some phases apart, so counting them would read every open job.
+        total = await self._count_jobs(query) if query.phase is None else None
+        return _json(JobsResponse(jobs=jobs, total=total, limit=query.limit, offset=query.offset))
+
+    async def _count_jobs(self, query: _JobsQuery | _StatsQuery) -> int:
+        filters = query.model_dump(include=set(JobFilters.__annotations__))
+        return await run_in_threadpool(self._supervisor.count_jobs, **filters)
 
     async def get_groups(self, _request: Request) -> Response:
         groups = await run_in_threadpool(self._supervisor.list_groups)
@@ -715,27 +729,12 @@ class _ApiHandlers:
 
     async def get_stats(self, request: Request) -> Response:
         query = _validate_query(_StatsQuery, request)
-        rows = await run_in_threadpool(
-            self._supervisor.stats,
-            group=query.group,
-            workflow=query.workflow,
-            since=query.since,
-            until=query.until,
-            limit=query.limit,
-            offset=query.offset,
-        )
-        return _json(StatsResponse(stats=rows))
+        rows = await run_in_threadpool(self._supervisor.stats, **dict(query))
+        return _json(StatsResponse(stats=rows, total=await self._count_jobs(query)))
 
     async def get_stats_summary(self, request: Request) -> Response:
         query = _validate_query(_StatsSummaryQuery, request)
-        summary = await run_in_threadpool(
-            self._supervisor.stats_summary,
-            group=query.group,
-            workflow=query.workflow,
-            since=query.since,
-            until=query.until,
-        )
-        return _json(summary)
+        return _json(await run_in_threadpool(self._supervisor.stats_summary, **dict(query)))
 
     async def _stream_events(self, request: Request) -> AsyncIterator[dict[str, str]]:
         loop, wake_event = asyncio.get_running_loop(), asyncio.Event()

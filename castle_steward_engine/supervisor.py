@@ -148,6 +148,7 @@ class Supervisor:
         self.review_wait = self.engine.review_wait
         self.is_wait_pending = self.engine.is_wait_pending
         self.list_groups = self.store.list_groups
+        self.count_jobs = self.store.count_jobs
         self.list_open_waits = self.store.list_open_waits
         self.latest_event_id = self.store.latest_event_id
         self._custom_spawner = spawner

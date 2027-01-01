@@ -54,6 +54,7 @@ from castle_steward_engine.sdk.waits import (
     parse_wait,
     validate_wait_reply,
 )
+from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import (
     CheckpointSummary,
     DesiredState,
@@ -492,6 +493,55 @@ def test_stats_summary_totals_match_rows(tmp_path: Path, scope: dict[str, Any]) 
             assert [r.job_id for r in engine.stats(limit=5, offset=2)] == ids[::-1][2:7]
 
 
+@pytest.mark.parametrize("descending", [True, False])
+@pytest.mark.parametrize("sort", JobSort)
+def test_stats_pages_follow_one_order_across_every_job(
+    tmp_path: Path, sort: JobSort, descending: bool
+) -> None:
+    def value(row: JobStats) -> float | str | None:
+        scores = [mean(e.scores.values()) for e in row.evaluations]
+        return {
+            JobSort.CREATED: row.created_at,
+            JobSort.UPDATED: row.updated_at,
+            JobSort.COST: row.cost_usd,
+            JobSort.ENGINE_TIME: row.engine_seconds,
+            JobSort.HUMAN_WAIT: row.human_wait_seconds,
+            JobSort.RATING: mean(scores) if scores else None,
+        }[sort]
+
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        rows = engine.stats(sort=sort, descending=descending)
+        values = [value(row) for row in rows]
+        known = [v for v in values if v is not None]
+        assert known == sorted(known, reverse=descending)
+        assert values[len(known) :] == [None] * (len(values) - len(known))
+        paged = [
+            row.job_id
+            for offset in (0, 5, 10)
+            for row in engine.stats(sort=sort, descending=descending, limit=5, offset=offset)
+        ]
+        assert paged == [row.job_id for row in rows] and set(paged) == set(ids)
+
+
+def test_search_matches_every_word_literally(tmp_path: Path) -> None:
+    with closing(Store(tmp_path)) as store:
+        fix = add_job(store, title="Fix 100% CPU", group_name="repo-a", workflow="code")
+        docs = add_job(store, title="Update docs", group_name="repo-a", workflow="ship")
+        untitled = add_job(store, group_name="repo-b", workflow="code")
+        for search, expected in (
+            ("", {fix, docs, untitled}),
+            ("fix", {fix}),
+            ("REPO-A ship", {docs}),
+            ("repo-a missing", set()),
+            ("0%", {fix}),
+            ("_", set()),
+            (str(untitled)[:13], {untitled}),
+        ):
+            assert {j.job_id for j in store.list_jobs(search=search)} == expected, search
+            assert store.count_jobs(search=search) == len(expected)
+
+
 def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -> None:
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         store = engine.store
@@ -509,6 +559,7 @@ def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -
         assert [j.job_id for j in store.list_jobs(related_to=ids[3])] == [ids[0]]
         assert [(g.name, g.ended_jobs) for g in store.list_groups()] == [("g0", 5), ("g1", 4)]
         store.list_jobs(limit=1)
+        assert store.count_jobs(ended=True, search="g0") == 5
         store.list_active_jobs()
         store.list_open_waits()
         engine.stats_summary()

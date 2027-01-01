@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from "react";
-import { fetchJobArtifact } from "./api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { fetchEndedJobs, fetchJobArtifact } from "./api";
 import { JobDetailPane } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
@@ -13,18 +13,21 @@ import {
   buildOldestWaitMap,
   buildVisiblePool,
   computeLivePill,
-  filterAndSortJobs,
+  countEnded,
   getActiveDevices,
-  historyPages,
-  historyQuery,
+  historyList,
+  isOnline,
+  listOpenJobs,
   useDevices,
 } from "./hooks/useDevices";
 import { useJobNotifications } from "./hooks/useJobNotifications";
 import { useJobSelection } from "./hooks/useJobSelection";
+import { useDebounced, usePages } from "./hooks/usePages";
 import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
   EMPTY_DRAFT,
   type GroupTab,
+  type JobWithDevice,
   type ModalState,
   type SortBy,
   type ViewFilterState,
@@ -40,6 +43,7 @@ const INITIAL_VIEW: ViewFilterState = {
   scope: "attention",
   groupTab: "active",
   sortBy: "updated",
+  search: "",
   deviceFilter: null,
 };
 
@@ -57,13 +61,13 @@ export function App() {
   const [submittingModal, setSubmittingModal] = useState(false);
 
   const viewRef = useRef<ViewFilterState>(INITIAL_VIEW);
+  const historyRef = useRef<{ view: ViewFilterState; jobs: JobWithDevice[] }>({ view: INITIAL_VIEW, jobs: [] });
   const artifactReqRef = useRef<symbol | null>(null);
 
   const updateView = (patch: Partial<ViewFilterState>) => {
     const next = { ...viewRef.current, ...patch };
     viewRef.current = next;
     setView(next);
-    devicesState.showHistory(historyQuery(next));
     return next;
   };
 
@@ -83,6 +87,11 @@ export function App() {
     devices: devicesState,
     shell,
     viewRef,
+    listJobs: (next) => {
+      if (historyList(next)) return historyRef.current.view === next ? historyRef.current.jobs : [];
+      const current = devicesState.getDevices();
+      return listOpenJobs(current, buildOldestWaitMap(current, next.deviceFilter), next);
+    },
     onFallbackScope: (scope) => updateView({ scope }),
   });
 
@@ -102,10 +111,30 @@ export function App() {
     () => buildOldestWaitMap(devices, view.deviceFilter),
     [devices, view.deviceFilter],
   );
+  const search = useDebounced(view.search);
+  const ended = historyList({ ...view, search });
+  const historyDevices = activeDevices.filter(isOnline);
+  const historyPages = usePages({
+    devices: historyDevices,
+    scope: ended && (ended.query.group ?? ""),
+    query: JSON.stringify(ended?.query),
+    version: historyDevices.map((d) => countEnded([d])).join(),
+    fetchPage: (device, request) => fetchEndedJobs(device.baseUrl, ended!.query, request),
+    compare: (a, b) => ended!.compare(a, b),
+  });
+  const { rows: historyRows, loading: historyLoading } = historyPages;
   const jobs = useMemo(
-    () => filterAndSortJobs(devices, waitMap, view),
-    [devices, waitMap, view],
+    () =>
+      historyList(view)
+        ? historyRows.map(({ device, row }) => ({ ...row, _device: device }))
+        : listOpenJobs(devices, waitMap, view),
+    [devices, waitMap, view, historyRows],
   );
+  // Only a loaded page may choose which job to open.
+  historyRef.current = { view, jobs: ended && !historyLoading ? jobs : [] };
+  useEffect(() => {
+    if (historyRows.length > 0 && !historyLoading) void jobState.maybeAutoSelect();
+  }, [historyRows, historyLoading]);
   const selectedDevice = devices.find((d) => d.id === selection.deviceId) || null;
   const filteredDevice = view.deviceFilter
     ? devices.find((d) => d.id === view.deviceFilter) || null
@@ -223,6 +252,7 @@ export function App() {
     // The cached job phase can lag behind the event that triggered the notification.
     updateView({
       scope: "attention",
+      search: "",
       deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null,
     });
     handleSelectJob(deviceId, jobId);
@@ -443,8 +473,9 @@ export function App() {
           scope={view.scope}
           groupTab={view.groupTab}
           sortBy={view.sortBy}
+          search={view.search}
           filteredDevice={filteredDevice}
-          historyPages={historyPages(devices, view)}
+          historyPages={ended && historyPages}
           selectedDeviceId={selection.deviceId}
           selectedJobId={selection.jobId}
           statsOpen={statsOpen && !bootError}
@@ -454,15 +485,13 @@ export function App() {
             jobState.reconcileSelectionForView(next);
           }}
           onSelectSort={(nextSort: SortBy) => updateView({ sortBy: nextSort })}
+          onSearch={(nextSearch) => updateView({ search: nextSearch })}
           onSelectJob={handleSelectJob}
-          onLoadMore={() => devicesState.loadMoreHistory(view.deviceFilter)}
         />
 
         {statsOpen && !bootError ? (
           <StatsPane
-            devices={
-              filteredDevice ? [filteredDevice] : devices.filter((d) => d.status !== "offline")
-            }
+            devices={historyDevices}
             group={view.scope.startsWith("group:") ? view.scope.slice(6) : null}
             onSelectJob={handleSelectJob}
             onMobileBack={() => setStatsView(false)}

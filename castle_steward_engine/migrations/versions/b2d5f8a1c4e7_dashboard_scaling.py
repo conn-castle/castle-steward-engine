@@ -29,7 +29,15 @@ def upgrade() -> None:
     op.create_index(
         "ix_jobs_group",
         "jobs",
-        ["group_name", "created_at", "job_id", "workflow", "desired_state", "ended_at"],
+        [
+            "group_name",
+            "created_at",
+            "job_id",
+            "workflow",
+            "desired_state",
+            "ended_at",
+            "title",
+        ],
     )
     op.create_index(
         "ix_waits_unanswered", "waits", ["job_id"], sqlite_where=sa.text("answered_at IS NULL")

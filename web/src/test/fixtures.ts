@@ -39,7 +39,6 @@ export const makeLocalDevice = (): DeviceInfo => ({
   loaded: true,
   jobs: [],
   groups: [],
-  history: {},
   openWaits: [],
   workflowMap: new Map(),
   drainingFor: null,

@@ -38,7 +38,7 @@ describe("Statistics pane", () => {
     vi.stubGlobal("fetch", async (url: string) => {
       const { origin, pathname } = new URL(url, location.origin);
       if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
-      return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job] });
+      return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job], total: 1 });
     });
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
@@ -46,25 +46,43 @@ describe("Statistics pane", () => {
     expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
   });
 
-  it("loads rows a page at a time and drops repeats when new jobs shift a page", async () => {
-    const jobs = Array.from({ length: 150 }, (_, n): JobStats => ({
-      ...jobSummaryDefaults, ...makeWaitJob(), job_id: `job-${n}`, title: `Job ${n}`, evaluations: [], workflow_stats: null,
-      created_at: new Date(Date.UTC(2026, 0, 2) - n * 60_000).toISOString(),
+  it("pages, sorts and searches every job, merging devices in the chosen order", async () => {
+    const row = (job_id: string, cost_usd: number | null): JobStats => ({
+      ...jobSummaryDefaults, ...makeWaitJob(), job_id, title: job_id, cost_usd, evaluations: [], workflow_stats: null,
       engine_seconds: 0, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0,
-    }));
-    vi.stubGlobal("fetch", async (url: string) => {
-      const { pathname, searchParams } = new URL(url, location.origin);
-      if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
-      const offset = Number(searchParams.get("offset"));
-      return jsonResponse({ stats: jobs.slice(offset, offset + Number(searchParams.get("limit"))) });
     });
-    render(<StatsPane devices={[makeLocalDevice()]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
-    const more = await screen.findByRole("button", { name: "Load more" });
-    expect(screen.getAllByRole("row")).toHaveLength(101);
-    jobs.unshift({ ...jobs[0], job_id: "new", title: "New job" });
-    fireEvent.click(more);
-    await waitFor(() => expect(screen.getAllByRole("row")).toHaveLength(151));
-    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
+    // Each server already returns its rows in the requested order.
+    const byCost = {
+      local: [...Array.from({ length: 60 }, (_, n) => row(`local-${n}`, 100 - n)), row("local-free", null)],
+      peer: [row("peer-a", 95.5), row("peer-b", 42.5), row("peer-free", null)],
+    };
+    const urls: URL[] = [];
+    vi.stubGlobal("fetch", async (raw: string) => {
+      const url = new URL(raw, location.origin);
+      urls.push(url);
+      if (url.pathname === "/api/stats/summary") return jsonResponse(noTotals);
+      const rows = url.origin === peer.baseUrl ? byCost.peer : byCost.local;
+      const offset = Number(url.searchParams.get("offset"));
+      return jsonResponse({ stats: rows.slice(offset, offset + 50), total: rows.length });
+    });
+    render(<StatsPane devices={[makeLocalDevice(), peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
+    const titles = () => screen.queryAllByRole("link").map((a) => a.textContent);
+    await screen.findByText("1–50 of 64");
+    fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
+    await waitFor(() => expect(titles().slice(4, 7)).toEqual(["local-4", "peer-a", "local-5"]));
+    expect(screen.getByRole("button", { name: "Sort by cost" }).closest("th")!.ariaSort).toBe("descending");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByText("51–64 of 64");
+    expect(titles()).toEqual([
+      ...Array.from({ length: 9 }, (_, n) => `local-${49 + n}`), "peer-b", "local-58", "local-59", "local-free", "peer-free",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
+    await waitFor(() => expect(urls.at(-1)!.search).toContain("sort=cost&descending=false&offset=0"));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: " retry " } });
+    await waitFor(() => expect(urls.filter((u) => u.searchParams.get("search") === "retry").map((u) => u.pathname).sort())
+      .toEqual(["/api/stats", "/api/stats", "/api/stats/summary", "/api/stats/summary"]));
   });
 
   it("accepts stats serialized by the coding plugin", () => {
@@ -109,7 +127,7 @@ describe("Statistics pane", () => {
       workflow_stats: ws,
       evaluations: [],
     });
-    // Served oldest-first; the pane must show newest-first. Its totals cover jobs not listed here.
+    // The totals cover jobs that are not on this page.
     const totals: StatsSummary = {
       cost_usd: 99.5, engine_seconds: 7200, human_wait_seconds: 60,
       phases: [
@@ -141,7 +159,7 @@ describe("Statistics pane", () => {
           if (failStats) return jsonResponse({ error: "boom" }, 500);
           if (url.startsWith("/api/stats/summary")) return jsonResponse(url.includes("since=") ? noTotals : totals);
           statsUrls.push(url);
-          return jsonResponse({ stats });
+          return jsonResponse({ stats: stats.toReversed(), total: stats.length });
         }
         const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
         if (job) return jsonResponse({ ...job, pending_waits: [] });
@@ -162,7 +180,7 @@ describe("Statistics pane", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
-    expect(statsUrls).toEqual(["/api/stats?limit=100&offset=0"]);
+    expect(statsUrls).toEqual(["/api/stats?sort=created&descending=true&offset=0&limit=50"]);
 
     const rows = screen.getAllByRole("row").slice(1);
     expect(rows.map((r) => within(r).getByRole("img").getAttribute("aria-label"))).toEqual([
@@ -201,7 +219,7 @@ describe("Statistics pane", () => {
     expect(within(rows[0]).getByText("Unrecognized stats")).toBeTruthy();
 
     fireEvent.click(within(screen.getByLabelText("Scopes and groups")).getByRole("button", { name: /repo-a/ }));
-    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a&limit=100&offset=0"));
+    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a&sort=created&descending=true&offset=0&limit=50"));
     fireEvent.click(await screen.findByRole("button", { name: "24h" }));
     await waitFor(() => expect(statsUrls.at(-1)).toContain("since="));
     const params = new URL(statsUrls.at(-1)!, "http://x").searchParams;
@@ -212,8 +230,8 @@ describe("Statistics pane", () => {
     await waitFor(() => expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—"));
     failStats = true;
     fireEvent.click(screen.getByRole("button", { name: "7d" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("Could not load statistics");
-    expect(screen.queryByText(/No jobs in this scope/)).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not load jobs from Local");
+    expect(screen.queryByText(/No jobs match/)).toBeNull();
     expect(screen.queryByText("Engine time")).toBeNull();
     failStats = false;
     fireEvent.click(screen.getByRole("button", { name: "All" }));

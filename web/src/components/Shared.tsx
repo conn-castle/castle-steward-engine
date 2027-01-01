@@ -1,6 +1,7 @@
-import { Fragment } from "react";
-import { type CodingWorkflowStats, safeHref } from "../api";
+import { Fragment, type ReactNode, useEffect, useRef } from "react";
+import { type CodingWorkflowStats, PAGE_SIZE, safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
+import type { Pages } from "../hooks/usePages";
 import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitBadge, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
@@ -325,18 +326,44 @@ export function DecisionOptions({ question }: { question: Question }) {
   );
 }
 
-/** Footer for a server-paged list. */
-export function LoadMore({
-  loading,
-  errors,
-  hasMore,
-  onLoadMore,
+export function SearchBox({
+  label,
+  value,
+  onSearch,
 }: {
-  loading: boolean;
-  errors: string[];
-  hasMore: boolean;
-  onLoadMore: () => void;
+  label: string;
+  value: string;
+  onSearch: (value: string) => void;
 }) {
+  return (
+    <input
+      type="search"
+      className="search-box"
+      aria-label={label}
+      placeholder="Search title, group, workflow or ID"
+      maxLength={200}
+      value={value}
+      onChange={(e) => onSearch(e.target.value)}
+    />
+  );
+}
+
+/** A scrolling server-paged list with its page controls below. */
+export function PagedList({
+  className,
+  pages,
+  children,
+}: {
+  className: string;
+  pages: Omit<Pages<unknown>, "scope">;
+  children: ReactNode;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const { id, page, rows, total, loading, errors, goTo } = pages;
+  const before = page * PAGE_SIZE;
+  useEffect(() => {
+    scrollRef.current!.scrollTop = 0;
+  }, [id]);
   return (
     <>
       {errors.map((msg) => (
@@ -344,12 +371,36 @@ export function LoadMore({
           {msg}
         </div>
       ))}
-      {(loading || hasMore) && (
-        <div className="load-more">
-          <button type="button" className="text-btn" disabled={loading} onClick={onLoadMore}>
-            {loading ? "Loading…" : "Load more"}
-          </button>
-        </div>
+      <div ref={scrollRef} className={className} aria-busy={loading}>
+        {children}
+      </div>
+      {rows.length > 0 && (
+        <nav className="pager" aria-label="Pages">
+          <span>
+            {(before + 1).toLocaleString()}–{(before + rows.length).toLocaleString()} of {total.toLocaleString()}
+          </span>
+          {total > PAGE_SIZE && (
+            <span className="pager-buttons">
+              {(
+                [
+                  ["First", 0, page > 0],
+                  ["Previous", page - 1, page > 0],
+                  ["Next", page + 1, before + rows.length < total],
+                ] as const
+              ).map(([label, target, enabled]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="text-btn"
+                  disabled={loading || !enabled}
+                  onClick={() => goTo(target)}
+                >
+                  {label}
+                </button>
+              ))}
+            </span>
+          )}
+        </nav>
       )}
     </>
   );

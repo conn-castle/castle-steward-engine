@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import batched
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Unpack, cast
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
@@ -76,6 +76,8 @@ from castle_steward_engine.status import (
     DesiredState,
     DrainReason,
     JobActivity,
+    JobFilters,
+    JobSort,
     JobStatus,
     JobSummary,
     PendingWait,
@@ -953,23 +955,28 @@ class Engine:
     def stats(
         self,
         *,
-        group: str | None = None,
-        workflow: str | None = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        sort: JobSort = JobSort.CREATED,
+        descending: bool = True,
         limit: int | None = None,
         offset: int = 0,
+        **filters: Unpack[JobFilters],
     ) -> list[JobStats]:
-        """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
-        now = datetime.now(UTC)
+        """Derive a statistics row for each matching job."""
+        by_activity = sort in (JobSort.ENGINE_TIME, JobSort.HUMAN_WAIT)
+        live = self._save_final_activity(**filters)[1] if by_activity else {}
         jobs = self.store.list_job_snapshots(
-            group=group, workflow=workflow, since=since, until=until, limit=limit, offset=offset
+            sort=sort,
+            descending=descending,
+            live_activity=live,
+            limit=limit,
+            offset=offset,
+            **filters,
         )
         job_ids = [job.job_id for job, _ in jobs]
         evaluations = self.store.list_evaluations(job_ids)
-        activity = self.store.saved_activity(job_ids)
+        activity = live | self.store.saved_activity(job_ids)
         activity |= self._derive_activity(
-            [job for job, _ in jobs if job.job_id not in activity], now=now
+            [job for job, _ in jobs if job.job_id not in activity], now=datetime.now(UTC)
         )
         return [
             JobStats(
@@ -981,36 +988,21 @@ class Engine:
             for job, record in jobs
         ]
 
-    def stats_summary(
-        self,
-        *,
-        group: str | None = None,
-        workflow: str | None = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
-    ) -> StatsSummary:
-        """Total the statistics of every job created in `[since, until)`."""
-        unsaved = self.store.list_job_snapshots(
-            group=group, workflow=workflow, since=since, until=until, activity_unsaved=True
-        )
-        activity = self._derive_activity([job for job, _ in unsaved], now=datetime.now(UTC))
-        # Deriving saved the final ones, so this total already includes those jobs.
-        saved = self.store.saved_activity(list(activity))
-        total = self.store.saved_stats_summary(
-            group=group, workflow=workflow, since=since, until=until
-        )
+    def stats_summary(self, **filters: Unpack[JobFilters]) -> StatsSummary:
+        """Total the statistics of every matching job."""
+        live, activity = self._save_final_activity(**filters)
+        total = self.store.saved_stats_summary(**filters)
         jobs: Counter[Phase] = Counter()
         flags: defaultdict[Phase, Counter[str]] = defaultdict(Counter)
         for phase in total.phases:
             jobs[phase.phase] += phase.jobs
             flags[phase.phase].update(phase.flags)
-        live = [(job, record) for job, record in unsaved if job.job_id not in saved]
         for job, record in live:
             jobs[job.phase] += 1
             if job.phase != Phase.COMPLETED:
                 stats = self._workflow_stats(record) or {}
                 flags[job.phase].update(key for key, value in stats.items() if value is True)
-        times = [activity[job.job_id] for job, _ in live]
+        times = activity.values()
         return total.model_copy(
             update={
                 "engine_seconds": total.engine_seconds + sum(t.engine_seconds for t in times),
@@ -1022,6 +1014,16 @@ class Engine:
                 ],
             }
         )
+
+    def _save_final_activity(
+        self, **filters: Unpack[JobFilters]
+    ) -> tuple[list[tuple[JobSummary, JobRecord]], dict[UUID, JobActivity]]:
+        """Save activity for every matching ended job, and return the other jobs with theirs."""
+        unsaved = self.store.list_job_snapshots(activity_unsaved=True, **filters)
+        activity = self._derive_activity([job for job, _ in unsaved], now=datetime.now(UTC))
+        saved = self.store.saved_activity(list(activity))
+        live = [(job, record) for job, record in unsaved if job.job_id not in saved]
+        return live, {job.job_id: activity[job.job_id] for job, _ in live}
 
     def _derive_activity(
         self, jobs: Sequence[JobSummary], *, now: datetime

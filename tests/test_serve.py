@@ -352,6 +352,9 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
         assert client.get("/api/stats?since=yesterday").status_code == 422
 
         assert len(_stats(limit="1")) == 1 and _stats(limit="1", offset="1") == []
+        assert len(_stats(search="ALPHA", sort="cost", descending="false")) == 1
+        assert client.get("/api/stats?search=alpha&offset=1").json() == {"stats": [], "total": 1}
+        assert client.get("/api/stats/summary?search=beta").json()["phases"] == []
         assert client.get("/api/stats?limit=501").status_code == 422
         summary = client.get("/api/stats/summary?group=grp").json()
         assert summary["phases"] == [{"phase": "waiting", "jobs": 1, "flags": {}}]
@@ -371,7 +374,11 @@ def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
         assert _ids("ended=false") == [open_id]
         assert _ids("ended=true&sort=updated") == [str(ended)]
         assert _ids(f"related_to={open_id}") == []
-        assert client.get("/api/jobs?sort=bogus").status_code == 422
+        assert _ids("sort=created&descending=false") == [open_id, str(ended)]
+        for query, total in (("limit=1", 2), ("search=ended", 1), ("phase=queued", None)):
+            assert client.get(f"/api/jobs?{query}").json()["total"] == total
+        for query in ("sort=bogus", "sort=engine_time", "search=" + "x" * 201):
+            assert client.get(f"/api/jobs?{query}").status_code == 422
         assert client.get("/api/groups").json() == {"groups": [{"name": "grp", "ended_jobs": 1}]}
 
 

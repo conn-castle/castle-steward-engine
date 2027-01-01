@@ -1,4 +1,5 @@
 import { NEEDS_ATTENTION, TERMINAL } from "../format";
+import { countEnded } from "../hooks/useDevices";
 import type { Phase } from "../types";
 import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../view-types";
 
@@ -40,9 +41,8 @@ export function Rail({
 }) {
   const attentionCount = pool.filter((j) => NEEDS_ATTENTION.has(j.phase)).length;
   const activeCount = pool.filter((j) => !TERMINAL.has(j.phase)).length;
-  // `pool` has only the ended jobs loaded so far, so count those on the server.
+  // `pool` has few of the ended jobs, so the server counts those.
   const serverGroups = activeDevices.flatMap((d) => d.groups);
-  const endedCount = serverGroups.reduce((sum, g) => sum + g.ended_jobs, 0);
   const groups = new Map<string, { active: number; dot: NavDot }>(
     serverGroups.map((g) => [g.name, { active: 0, dot: null }]),
   );
@@ -92,7 +92,7 @@ export function Rail({
           pool.reduce<NavDot>((dot, j) => worstDot(dot, j.phase), null),
         )}
         {renderNavBtn("active", "All Active Jobs", activeCount)}
-        {renderNavBtn("history", "History", endedCount)}
+        {renderNavBtn("history", "History", countEnded(activeDevices))}
       </div>
       <div>
         <div className="rail-section-title">Devices</div>

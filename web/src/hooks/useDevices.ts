@@ -5,20 +5,18 @@ import {
   fetchDeviceHealth,
   fetchDevices,
   fetchDeviceWorkflows,
-  fetchEndedJobs,
   fetchGroups,
   fetchJobDetail,
   fetchOpenJobs,
   fetchOpenWaits,
   fetchRelatedJobs,
-  MAX_PAGE_SIZE,
-  PAGE_SIZE,
   removeDevice as apiRemoveDevice,
   subscribeDeviceEvents,
 } from "../api";
 import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL, waitBadge } from "../format";
 import type { DeviceSummary, JobStatus, JobSummary } from "../types";
-import type { RunEvent, DeviceInfo, DeviceStatus, HistoryPage, HistoryQuery, JobWithDevice, OldestWaitMap, ViewFilterState } from "../view-types";
+import type { RunEvent, DeviceInfo, DeviceStatus, HistoryQuery, JobWithDevice, OldestWaitMap, ViewFilterState } from "../view-types";
+import { compareBy } from "./usePages";
 
 export interface DeviceSyncListener {
   onEvent(deviceId: string, ev: RunEvent): void;
@@ -68,7 +66,6 @@ export function createDeviceInfo(opts: {
     loaded: false,
     jobs: [],
     groups: [],
-    history: {},
     openWaits: [],
     workflowMap: new Map(),
     drainingFor: null,
@@ -91,33 +88,34 @@ function upsertJob(dev: DeviceInfo, job: JobStatus, insert: boolean): DeviceInfo
   };
 }
 
-const sortTime = (job: JobSummary, sort: HistoryQuery["sort"]) =>
-  Date.parse(sort === "created" ? job.created_at : job.updated_at);
+const SORTS = {
+  updated: { sort: "updated", descending: true },
+  created: { sort: "created", descending: true },
+  oldest: { sort: "created", descending: false },
+  cost: { sort: "cost", descending: true },
+} as const;
 
-export const historyKey = ({ group, sort }: HistoryQuery) => `${sort}:${group ?? ""}`;
+const jobOrder = ({ sort, descending }: Pick<HistoryQuery, "sort" | "descending">) =>
+  compareBy<JobSummary>(
+    (job) => (sort === "cost" ? job.cost_usd : Date.parse(sort === "created" ? job.created_at : job.updated_at)),
+    descending,
+  );
 
-/** The history list this view shows, if any. */
-export function historyQuery({ scope, groupTab, sortBy }: ViewFilterState): HistoryQuery | null {
-  const sort = sortBy === "created" ? "created" : "updated";
-  if (scope === "history") return { group: null, sort };
-  return scope.startsWith("group:") && groupTab === "history" ? { group: scope.slice(6), sort } : null;
+/** The server-paged list of ended jobs this view shows and its order, or `null` for open jobs. */
+export function historyList({ scope, groupTab, sortBy, search }: ViewFilterState) {
+  const isGroup = scope.startsWith("group:");
+  if (scope !== "history" && !(isGroup && groupTab === "history")) return null;
+  // Ended jobs are not waiting, so that order falls back to the default.
+  const order = SORTS[sortBy === "wait_age" ? "updated" : sortBy];
+  const query: HistoryQuery = { group: isGroup ? scope.slice(6) : null, search: search.trim() || null, ...order };
+  return { query, compare: jobOrder(order) };
 }
 
-/** The shown history's loaded extent on each device that can still load more. */
-export function historyPages(devices: DeviceInfo[], view: ViewFilterState): HistoryPage[] {
-  const query = historyQuery(view);
-  if (!query) return [];
-  return getActiveDevices(devices, view.deviceFilter)
-    .filter((d) => d.status !== "offline")
-    .flatMap((d) => d.history[historyKey(query)] ?? []);
-}
+/** Devices that can answer now. An offline device also shows as connecting during each retry. */
+export const isOnline = (d: DeviceInfo) => d.loaded && (d.status === "live" || d.status === "reconnecting");
 
-/**
- * Where to stop showing rows merged from several devices. A device can still have unloaded rows
- * older than its oldest loaded one, so anything older than that would leave gaps.
- */
-export const pageCutoff = (oldest: number[]) =>
-  Math.max(-Infinity, ...oldest.filter((time) => time !== Infinity));
+export const countEnded = (devices: DeviceInfo[]) =>
+  devices.flatMap((d) => d.groups).reduce((total, g) => total + g.ended_jobs, 0);
 
 export function getActiveDevices(devices: DeviceInfo[], deviceFilter: string | null): DeviceInfo[] {
   return deviceFilter ? devices.filter((d) => d.id === deviceFilter) : devices;
@@ -165,29 +163,26 @@ export function isInView(job: JobSummary, { scope, groupTab }: ViewFilterState):
   return job.group === scope.slice(6) && ended === (groupTab === "history");
 }
 
-export function filterAndSortJobs(
+/** Match like the server's `search`: every word is in a shown field or starts the job ID. */
+function matchesSearch(job: JobSummary, search: string): boolean {
+  const fields = [job.title ?? "", job.group, job.workflow].map((text) => text.toLowerCase());
+  const id = job.job_id.replaceAll("-", "");
+  return search.toLowerCase().split(/\s+/).every((word) =>
+    fields.some((text) => text.includes(word)) || id.startsWith(word.replaceAll("-", "")));
+}
+
+/** The jobs in a view of open jobs. */
+export function listOpenJobs(
   devices: DeviceInfo[],
   waitMap: OldestWaitMap,
   view: ViewFilterState,
 ): JobWithDevice[] {
-  const { sortBy } = view;
-  const query = historyQuery(view);
-  const cutoff = pageCutoff(historyPages(devices, view).map((page) => page.oldest));
-  const list = buildVisiblePool(devices, view.deviceFilter).filter((j) => {
-    if (!isInView(j, view)) return false;
-    if (!query) return true;
-    const oldest = j._device.history[historyKey(query)]?.oldest ?? Infinity;
-    return sortTime(j, query.sort) >= Math.max(cutoff, oldest);
-  });
-  return list.sort((a, b) => {
-    if (sortBy === "created") return sortTime(b, "created") - sortTime(a, "created");
-    if (sortBy === "wait_age") {
-      const wa = waitMap.get(`${a._device.id}:${a.job_id}`)?.timestamp ?? Infinity;
-      const wb = waitMap.get(`${b._device.id}:${b.job_id}`)?.timestamp ?? Infinity;
-      if (wa !== wb) return wa - wb;
-    }
-    return sortTime(b, "updated") - sortTime(a, "updated");
-  });
+  const waitingSince = (job: JobWithDevice) => waitMap.get(`${job._device.id}:${job.job_id}`)?.timestamp ?? null;
+  const byWait = compareBy(waitingSince, false);
+  const order = jobOrder(SORTS[view.sortBy === "wait_age" ? "updated" : view.sortBy]);
+  return buildVisiblePool(devices, view.deviceFilter)
+    .filter((job) => isInView(job, view) && matchesSearch(job, view.search))
+    .sort((a, b) => (view.sortBy === "wait_age" && byWait(a, b)) || order(a, b));
 }
 
 export function computeLivePill(
@@ -233,7 +228,6 @@ function createDeviceController(
   let devices: DeviceInfo[] = [];
   let disposed = false;
   let nextSeq = 0;
-  let shownHistory: HistoryQuery | null = null;
   const runtimes = new Map<string, DeviceRuntime>();
 
   const commit = (next: DeviceInfo[]) => {
@@ -329,35 +323,6 @@ function createDeviceController(
     });
   };
 
-  /** Load the next page of the shown history, or reload what is already loaded of it. */
-  const loadHistory = async (deviceId: string, { reload = false } = {}) => {
-    const dev = devices.find((d) => d.id === deviceId);
-    const query = shownHistory;
-    if (!dev || !query) return;
-    const rt = getRuntime(deviceId);
-    const key = historyKey(query);
-    const page = dev.history[key] ?? { loaded: 0, oldest: Infinity, loading: false, error: null };
-    if (!reload && (page.loading || page.oldest === -Infinity)) return;
-    const setPage = (next: HistoryPage) =>
-      updateDevice(deviceId, (d) => ({ ...d, history: { ...d.history, [key]: next } }));
-    setPage({ ...page, loading: true, error: null });
-    const offset = reload ? 0 : page.loaded;
-    const limit = reload ? Math.min(MAX_PAGE_SIZE, Math.max(PAGE_SIZE, page.loaded)) : PAGE_SIZE;
-    const seq = ++nextSeq;
-    try {
-      const jobs = await fetchEndedJobs(dev.baseUrl, query, limit, offset);
-      if (disposed || runtimes.get(deviceId) !== rt) return;
-      const oldest = jobs.length < limit ? -Infinity : sortTime(jobs[jobs.length - 1], query.sort);
-      mergeJobs(deviceId, jobs, seq);
-      setPage({ loaded: offset + jobs.length, oldest, loading: false, error: null });
-    } catch (err) {
-      if (disposed || runtimes.get(deviceId) !== rt) return;
-      const error = `Could not load history from ${dev.name}: ${errorText(err)}`;
-      setPage({ ...page, loading: false, error });
-    }
-    await listener.current?.onRefreshed(deviceId, { full: false, reloadEvents: false, settled: true });
-  };
-
   const ensureWorkflows = async (dev: DeviceInfo) => {
     const rt = getRuntime(dev.id);
     if (rt.workflowsLoaded || rt.workflowsInFlight) return;
@@ -406,24 +371,20 @@ function createDeviceController(
     // Rows from job responses requested after this snapshot are newer than it.
     const newer = (jobId: string) => (rt.jobSeq.get(jobId) ?? 0) > seq;
     const open = new Set(jobs.map((j) => j.job_id));
-    const key = shownHistory && historyKey(shownHistory);
     updateDevice(deviceId, (d) => ({
       ...d,
       jobs: [
-        // Ended jobs never reopen, so the loaded ones stay valid.
+        // Ended jobs never reopen, so the ones already here stay valid.
         ...d.jobs.filter((j) => newer(j.job_id) || (TERMINAL.has(j.phase) && !open.has(j.job_id))),
         ...jobs.filter((j) => !newer(j.job_id)),
       ],
       groups,
-      // Jobs can have ended unseen, so reload the history on screen and forget the rest.
-      history: key && d.history[key] ? { [key]: d.history[key] } : {},
       openWaits: [
         ...openWaits.filter((w) => !newer(w.job_id)),
         ...d.openWaits.filter((w) => newer(w.job_id)),
       ],
       loaded: true,
     }));
-    void loadHistory(deviceId, { reload: true });
     // A new or reset stream can skip the event that resolved a job. This snapshot settles only
     // transitions that arrived before it was requested. A job it omits has ended.
     const waiting = new Set(openWaits.map((w) => w.job_id));
@@ -627,20 +588,6 @@ function createDeviceController(
       const seq = ++nextSeq;
       const jobs = await fetchRelatedJobs(dev.baseUrl, jobId);
       if (!disposed && jobs.length > 0) mergeJobs(deviceId, jobs, seq);
-    },
-    showHistory: (query: HistoryQuery | null) => {
-      shownHistory = query;
-      if (!query) return;
-      for (const dev of devices) {
-        // An offline device loads its history when it reconnects.
-        const idle = !dev.loaded || dev.status === "offline";
-        if (!idle && !dev.history[historyKey(query)]) void loadHistory(dev.id);
-      }
-    },
-    loadMoreHistory: (deviceFilter: string | null) => {
-      for (const dev of getActiveDevices(devices, deviceFilter)) {
-        if (dev.status !== "offline") void loadHistory(dev.id);
-      }
     },
     checkLocalHealth: () => {
       const local = devices.find((d) => d.isLocal);

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
+from typing import TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -29,10 +31,26 @@ class Phase(StrEnum):
 
 
 class JobSort(StrEnum):
-    """Newest-first job list order."""
+    """What a job list is ordered by. Jobs without a value come last in either direction."""
 
     CREATED = "created"
     UPDATED = "updated"
+    COST = "cost"
+    ENGINE_TIME = "engine_time"
+    HUMAN_WAIT = "human_wait"
+    RATING = "rating"
+
+
+class JobFilters(TypedDict, total=False):
+    """Conditions that a listed job must all meet. `None` means any."""
+
+    group: str | None
+    workflow: str | None
+    since: datetime | None  # `created_at` at or after
+    until: datetime | None  # `created_at` before
+    search: str | None  # every word is in the title, group or workflow, or starts the job ID
+    ended: bool | None
+    related_to: UUID | None  # that job's parent and children
 
 
 class TurnStatus(StrEnum):
