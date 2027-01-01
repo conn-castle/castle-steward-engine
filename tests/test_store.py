@@ -203,35 +203,39 @@ def test_breaking_epoch_migration_requires_zero_open_jobs(
 ) -> None:
     import castle_steward_engine.store as store_mod
 
-    store = Store(tmp_path)
-    jid = uuid4()
-    add_job(store, jid)
-    store.close()
+    db_path = tmp_path / "engine.db"
+    cfg = _alembic_cfg()
+    engine = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, _EPOCH_INTRO_REVISION)
+            conn.exec_driver_sql(
+                "INSERT INTO jobs (job_id, workflow, input_json, created_at, updated_at) "
+                "VALUES (?, 'demo', '{}', '2026-12-12T00:00:00Z', '2026-12-12T00:00:00Z')",
+                (uuid4().hex,),
+            )
+    finally:
+        engine.dispose()
 
-    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
     with pytest.raises(SchemaVersionError, match="stew-engine serve"):
         Store(tmp_path, create=False)
     with pytest.raises(SchemaVersionError, match=r"1 open job"):
         Store(tmp_path, create=True)
 
-    # Once every job has ended, an epoch-bump migration is allowed to run.
-    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH)
-    store = Store(tmp_path)
-    store.mark_ended(jid)
-    store.close()
+    # Once every job has ended, the epoch-bump migration is allowed to run.
+    with closing(sqlite3.connect(str(db_path))) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 1
+        raw.execute("UPDATE jobs SET ended_at = updated_at")
+        raw.commit()
+        Store(tmp_path, create=True).close()
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_EPOCH
 
-    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
-    upgraded: list[str] = []
-
-    def _fake_upgrade(cfg: Config, rev: str) -> None:
-        upgraded.append(rev)
-        cfg.attributes["connection"].exec_driver_sql(f"PRAGMA user_version = {SCHEMA_EPOCH + 1}")
-
-    monkeypatch.setattr(command, "upgrade", _fake_upgrade)
-    with closing(Store(tmp_path, create=True)) as migrated:
-        assert upgraded == ["head"]
-        with migrated._read_engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SCHEMA_EPOCH + 1
+    # An engine from before the bump refuses the migrated database.
+    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", 1)
+    for create in (True, False):
+        with pytest.raises(SchemaVersionError, match="newer than code epoch 1"):
+            Store(tmp_path, create=create)
 
 
 def test_tolerant_stored_json_readers_and_strict_external_validation(tmp_path: Path) -> None:
