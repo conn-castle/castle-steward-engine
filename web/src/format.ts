@@ -34,6 +34,7 @@ export function getReplyableWaits(job: JobStatus | null): PendingWait[] {
 
 export const SSE_TYPES = [
   "job_created",
+  "job_title_changed",
   "job_started",
   "job_queued",
   "job_waiting",
@@ -427,6 +428,7 @@ export function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
   const openTurns = new Map<string, TimelineTurnItem>();
 
   for (const ev of events || []) {
+    if (ev.type === "job_title_changed") continue;
     const node = eventNode(ev);
     const round = roundBySeq.get(ev.seq) || 1;
     const nodeTotal = node ? totalRounds.get(node) || 1 : 1;

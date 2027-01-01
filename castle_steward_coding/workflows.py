@@ -15,6 +15,7 @@ from castle_steward_coding import (
     ship,
     stats,
     summaries,
+    tools,
     worktree,
 )
 from castle_steward_coding.state import (
@@ -90,16 +91,16 @@ def _build_ship_graph() -> Graph[ShipState]:
 
 
 def coding_label(job_input: models._CheckoutInput) -> JobLabel:
-    """Derive repository group and untruncated first-line title from coding workflow input."""
+    """Derive repository group and initial title from coding workflow input."""
     checkout = job_input.checkout
     try:
         group = worktree.repository_name(checkout) or "coding"
     except git_ops.GitError:
         group = checkout.name or "coding"
-    title: str | None = None
-    if isinstance(job_input, models._TaskInput):
-        title = next((line.strip() for line in job_input.task.splitlines() if line.strip()), None)
-    elif isinstance(job_input, models.ShipInput):
+    title = job_input.title
+    if title is None and isinstance(job_input, models._TaskInput):
+        title = tools.short_title(job_input.task)
+    elif title is None and isinstance(job_input, models.ShipInput):
         branch: str | None = None
         if checkout.is_dir():
             try:

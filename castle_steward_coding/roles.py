@@ -39,7 +39,7 @@ def _check_pr(context: dict[str, JsonValue]) -> github.ExistingPr:
 ORCHESTRATOR = Role(
     name="orchestrator",
     tools={
-        "submit_assessment": tools.TaskAssessment,
+        "submit_assessment": tools.CoordinateAssessment,
         "submit_task_check": tools.TaskCheck,
         "submit_human_follow_up_triage": tools.HumanFollowUpTriage,
         "submit_gate_decision": tools.MergeGateDecision,

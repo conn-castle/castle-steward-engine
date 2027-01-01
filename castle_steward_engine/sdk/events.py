@@ -103,6 +103,11 @@ class JobCreatedEvent(EventBase):
     title: NonBlankStr | None = None
 
 
+class JobTitleChangedEvent(EventBase):
+    type: Literal["job_title_changed"] = "job_title_changed"
+    title: NonBlankStr
+
+
 class JobEvent(EventBase):
     """Lifecycle milestone emitted by `Engine` (including `job_started` on resumes)."""
 
@@ -197,6 +202,7 @@ class ReplyRecordedEvent(EventBase):
 
 type RunEvent = Annotated[
     JobCreatedEvent
+    | JobTitleChangedEvent
     | JobEvent
     | JobFailedEvent
     | JobWarningEvent
@@ -231,6 +237,7 @@ __all__ = [
     "JobCreatedEvent",
     "JobEvent",
     "JobFailedEvent",
+    "JobTitleChangedEvent",
     "JobWarningEvent",
     "NodeSummary",
     "ReplyRecordedEvent",

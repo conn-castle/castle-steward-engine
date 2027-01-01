@@ -101,6 +101,7 @@ class AgentNode:
     on_failed: Callable[[Any, TurnFailedError], Mapping[str, Any]] | None = None
     best_effort: bool = False
     summary: Callable[[Any, Any], NodeSummary | None] | None = None
+    job_title: Callable[[Any, Any], str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +203,7 @@ class Graph[S: BaseModel]:
         on_failed: Callable[[Any, TurnFailedError], Mapping[str, Any]] | None = None,
         best_effort: bool = False,
         summary: Callable[[Any, R], NodeSummary | None] | None = None,
+        job_title: Callable[[Any, R], str | None] | None = None,
     ) -> Self:
         """Add an agent; `summary(state, result)` is recorded on its `turn_completed` event."""
         if best_effort and on_failed is not None:
@@ -217,6 +219,7 @@ class Graph[S: BaseModel]:
                 on_failed=on_failed,
                 best_effort=best_effort,
                 summary=summary,
+                job_title=job_title,
             )
         )
         return self

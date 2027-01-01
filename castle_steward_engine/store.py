@@ -55,6 +55,7 @@ from castle_steward_engine.sdk.events import (
     EventBase,
     JobCreatedEvent,
     JobFailedEvent,
+    JobTitleChangedEvent,
     ReplyRecordedEvent,
     TurnUsage,
     WaitOpenedEvent,
@@ -724,6 +725,19 @@ class Store:
             removed = self._remove_stopped(session)
             session.commit()
         return removed or wake
+
+    def set_job_title(self, job_id: UUID, title: str) -> None:
+        """Record the accepted title once, including on replay after a pause."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.title == title:
+                return
+            event = self._add_event(session, job_id, JobTitleChangedEvent, title=title)
+            job.title = event.title
+            job.updated_at = event.ts.isoformat()
+            session.commit()
 
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
         """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""

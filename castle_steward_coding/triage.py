@@ -147,6 +147,7 @@ def ask_follow_up_jobs(state: ShipStateBase) -> list[ChildJob]:
             workflow="code-and-ship",
             input={
                 **base_input,
+                "title": tools.short_title(item.title),
                 "task": f"{item.title}\n\nFollow-up from merged {pr_ref}:\n\n{item.task}",
             },
         )
