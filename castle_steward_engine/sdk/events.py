@@ -71,6 +71,7 @@ class NodeSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    job_title: NonBlankStr | None = None  # New plain-text job title on completion
     summary: NonBlankStr | None = None  # Short inline headline
     body: NonBlankStr | None = None  # Prose shown below the headline
     details: DetailSection | None = None

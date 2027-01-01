@@ -296,7 +296,7 @@ def add_code_stage[S: CodeStateBase](
     g.agent(
         "coordinate",
         role=ORCHESTRATOR,
-        expects=tools.TaskAssessment,
+        expects=tools.CoordinateAssessment,
         ask=lambda s: Turn(
             session="orchestrator:coordinate",
             prompt=prompts.coordinate_prompt(s),

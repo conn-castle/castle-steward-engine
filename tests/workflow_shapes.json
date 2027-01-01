@@ -1,6 +1,6 @@
 {
   "cleanup": {
-    "input_schema_sha256": "d9641a7d9db8c6a3",
+    "input_schema_sha256": "8dde4589fbe55545",
     "nodes": [
       "audit_interfaces",
       "finish",
@@ -10,10 +10,10 @@
       "start_wave",
       "update_waves"
     ],
-    "state_schema_sha256": "68c92b1e4f3ca2de"
+    "state_schema_sha256": "471ac1fb49b294b3"
   },
   "cleanup-task": {
-    "input_schema_sha256": "3c9aeb19aaef2e9d",
+    "input_schema_sha256": "76822d61b66caf4e",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -50,10 +50,10 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "b5c9e04bc8e98a98"
+    "state_schema_sha256": "ec42ba027c75f081"
   },
   "code": {
-    "input_schema_sha256": "3c9aeb19aaef2e9d",
+    "input_schema_sha256": "76822d61b66caf4e",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -75,10 +75,10 @@
       "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "664f57abee7613be"
+    "state_schema_sha256": "e1e9abd7a1c59d16"
   },
   "code-and-ship": {
-    "input_schema_sha256": "3c9aeb19aaef2e9d",
+    "input_schema_sha256": "76822d61b66caf4e",
     "nodes": [
       "address_human_review",
       "address_review",
@@ -118,10 +118,10 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "b5c9e04bc8e98a98"
+    "state_schema_sha256": "ec42ba027c75f081"
   },
   "ship": {
-    "input_schema_sha256": "568cba7c183e20ab",
+    "input_schema_sha256": "ab5de92d80c1057a",
     "nodes": [
       "admin_merge",
       "ask_ci_wait",
@@ -143,10 +143,10 @@
       "spawn_triage_jobs",
       "verify_merge"
     ],
-    "state_schema_sha256": "1fd8929adf34c585"
+    "state_schema_sha256": "e1dd6640da309b0e"
   },
   "single-agent-code": {
-    "input_schema_sha256": "cc3eb9821e8eaf0f",
+    "input_schema_sha256": "862e19e44be5bc54",
     "nodes": [
       "address_review",
       "assign_agents",
@@ -158,6 +158,6 @@
       "resolve_setup",
       "review_code"
     ],
-    "state_schema_sha256": "40ac8bc0f35996a1"
+    "state_schema_sha256": "4609b983b84a029c"
   }
 }

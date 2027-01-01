@@ -56,6 +56,8 @@ from castle_steward_engine.sdk.events import (
     JobCreatedEvent,
     JobFailedEvent,
     ReplyRecordedEvent,
+    StepEvent,
+    TurnCompletedEvent,
     TurnUsage,
     WaitOpenedEvent,
     parse_run_event,
@@ -1014,6 +1016,16 @@ class Store:
         ).one()
         seq = int(latest or 0) + 1
         event = event_cls(seq=seq, ts=datetime.now(UTC), job_id=job_id, **fields)
+        if (
+            isinstance(event, (StepEvent, TurnCompletedEvent))
+            and event.summary
+            and event.summary.job_title
+        ):
+            session.exec(
+                update(JobRecord)
+                .where(col(JobRecord.job_id) == job_id)
+                .values(title=event.summary.job_title, updated_at=event.ts.isoformat())
+            )
         session.add(_event_record(event))
         return event
 

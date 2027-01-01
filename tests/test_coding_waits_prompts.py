@@ -630,7 +630,7 @@ def test_review_and_pr_resolution_submission_validation(tmp_path: Path) -> None:
         )
 
 
-def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: Path) -> None:
+def test_coding_label_handles_repos_worktrees_and_initial_titles(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, "alpha-repo")
     wt = tmp_path / "external-wt" / "feature-branch"
     wt.parent.mkdir(parents=True)
@@ -642,7 +642,7 @@ def test_coding_label_handles_repos_worktrees_and_untruncated_titles(tmp_path: P
     )
     assert (code_label.group, code_label.title, code_label.lock_path) == (
         "alpha-repo",
-        long_title,
+        long_title[:79] + "…",
         str(wt),
     )
     assert (

@@ -61,7 +61,7 @@ from tests._fake_gh_cli import gh_tcomment
 from tests.coding_fakes import (
     AGENTS_WITH_SKILLS,
     AGENTS_WITHOUT_SKILLS,
-    ASSESS_LOW,
+    MANUAL_LOW,
     WORKFLOWS,
     base_input,
     coder_session,
@@ -890,7 +890,7 @@ def test_simplify_gate_rechecks_simplifier(
     job = base_input(repo, config={"simplify_min_lines": 0})
     if manual:
         job["manual_setup"] = manual_setup_payload(
-            assessment=ASSESS_LOW, simplifier=AgentProfiles().fable_high.model_dump()
+            assessment=MANUAL_LOW, simplifier=AgentProfiles().fable_high.model_dump()
         )
     with coding_job(tmp_path, "code", job, al) as (eng, jid):
         with pytest.raises(ValueError, match=expected) if " " in expected else nullcontext():
@@ -1375,8 +1375,9 @@ def test_cleanup_phases(
     update_prompts: list[str] = []
 
     def child(state: CodeAndShipState, _job: JobInfo) -> dict[str, Any]:
-        assert state.input.model_dump(exclude={"task"}, exclude_none=True) == inputs
-        name = state.task_text.splitlines()[0]
+        assert state.input.model_dump(exclude={"task", "title"}, exclude_none=True) == inputs
+        name = state.input.title
+        assert name is not None
         if name.startswith("b"):
             return {"task_check": TaskCheck(proceed=False, summary=f"{name} is too broad")}
         sha = _commit(repo, name, name, name)
