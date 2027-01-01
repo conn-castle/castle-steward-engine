@@ -10,6 +10,8 @@ interface LoadedPage<T> {
   rows: T[];
   total: number;
   hasMore: boolean;
+  /** The time each device's rows describe, or `null` before any have loaded. */
+  asOf: Record<string, string> | null;
   errors: string[];
 }
 
@@ -69,6 +71,7 @@ export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
     rows: rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE),
     total: rows.length,
     hasMore: page < last,
+    asOf: null,
     errors: [],
     loading: false,
     goTo: (next) => setRequested({ query, page: next }),
@@ -78,13 +81,14 @@ export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
 /**
  * Pages through one sorted list that several devices each serve part of. Each page records how many
  * rows it took from each device, which is where the next page starts, so pages open in sequence.
- * Later pages show the list as it was when the first one loaded.
+ * Later pages show the list as it was when the first one loaded. Without `version`, the first page
+ * does too, in every order, until `scope` changes.
  */
 export function usePages<T>({
   devices,
   scope,
   query,
-  version = "",
+  version,
   fetchPage,
   compare,
 }: {
@@ -119,7 +123,9 @@ export function usePages<T>({
     const controller = new AbortController();
     const { fetchPage, compare } = latestRef.current;
     const devices = latestRef.current.devices.filter((d) => !start || start.devices.has(d.id));
-    const startOf = (device: DeviceInfo) => start?.devices.get(device.id) ?? { offset: 0, asOf: null };
+    const kept = version === undefined && loaded?.scope === scopeKey ? loaded.asOf : null;
+    const startOf = (device: DeviceInfo) =>
+      start?.devices.get(device.id) ?? { offset: 0, asOf: kept?.[device.id] ?? null };
     void Promise.allSettled(
       devices.map((device) =>
         fetchPage(device, { ...startOf(device), limit: PAGE_SIZE, signal: controller.signal }),
@@ -137,10 +143,9 @@ export function usePages<T>({
         rows.push({ device: next.device, row: next.rows[next.taken++] });
       }
       const errors = [...(start?.errors ?? []), ...loadErrors(results, devices)];
-      const next = queues.map((q) => {
-        const { offset, asOf } = startOf(q.device);
-        return { id: q.device.id, offset: offset + q.taken, asOf: asOf ?? q.asOf, total: q.total };
-      });
+      const next = queues.map(({ device, taken, asOf, total }) => (
+        { id: device.id, offset: startOf(device).offset + taken, asOf, total }
+      ));
       pages[page + 1] = { devices: new Map(next.map((d) => [d.id, d])), errors };
       setLoaded({
         id,
@@ -149,6 +154,7 @@ export function usePages<T>({
         rows,
         total: next.reduce((sum, d) => sum + d.total, 0),
         hasMore: next.some((d) => d.offset < d.total),
+        asOf: { ...kept, ...Object.fromEntries(next.map((d) => [d.id, d.asOf])) },
         errors,
       });
     });
@@ -156,7 +162,9 @@ export function usePages<T>({
   }, [scopeKey, listKey, id, page, reloadKey]);
 
   const shown =
-    loaded?.scope === scopeKey ? loaded : { id, page, rows: [], total: 0, hasMore: false, errors: [] };
+    loaded?.scope === scopeKey
+      ? loaded
+      : { id, page, rows: [], total: 0, hasMore: false, asOf: null, errors: [] };
   return {
     ...shown,
     loading: scopeKey !== null && loaded?.id !== id,

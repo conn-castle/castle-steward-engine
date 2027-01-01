@@ -962,7 +962,8 @@ class Engine:
         offset: int = 0,
         **filters: Unpack[JobFilters],
     ) -> list[JobStats]:
-        """Derive a statistics row for each matching job."""
+        """Derive a statistics row for each matching job, as of `as_of` or now."""
+        as_of = filters["as_of"] = filters.get("as_of") or datetime.now(UTC)
         by_activity = sort in (JobSort.ENGINE_TIME, JobSort.HUMAN_WAIT)
         live = self._save_final_activity(**filters)[1] if by_activity else {}
         jobs = self.store.list_job_snapshots(
@@ -975,10 +976,10 @@ class Engine:
             **filters,
         )
         job_ids = [job.job_id for job, _ in jobs]
-        evaluations = self.store.list_evaluations(job_ids)
-        activity = live | self.store.saved_activity(job_ids)
+        evaluations = self.store.list_evaluations(job_ids, as_of)
+        activity = live | self.store.saved_activity(job_ids, as_of)
         activity |= self._derive_activity(
-            [job for job, _ in jobs if job.job_id not in activity], now=datetime.now(UTC)
+            [job for job, _ in jobs if job.job_id not in activity], now=as_of
         )
         return [
             JobStats(
@@ -991,7 +992,8 @@ class Engine:
         ]
 
     def stats_summary(self, **filters: Unpack[JobFilters]) -> StatsSummary:
-        """Total the statistics of every matching job."""
+        """Total the statistics of every matching job, as of `as_of` or now."""
+        filters["as_of"] = filters.get("as_of") or datetime.now(UTC)
         live, activity = self._save_final_activity(**filters)
         total = self.store.saved_stats_summary(**filters)
         jobs: Counter[Phase] = Counter()
@@ -1021,9 +1023,11 @@ class Engine:
         self, **filters: Unpack[JobFilters]
     ) -> tuple[list[tuple[JobSummary, JobRecord]], dict[UUID, JobActivity]]:
         """Save activity for every matching ended job, and return the other jobs with theirs."""
+        as_of = filters["as_of"]
+        assert as_of is not None
         unsaved = self.store.list_job_snapshots(activity_unsaved=True, **filters)
-        activity = self._derive_activity([job for job, _ in unsaved], now=datetime.now(UTC))
-        saved = self.store.saved_activity(list(activity))
+        activity = self._derive_activity([job for job, _ in unsaved], now=as_of)
+        saved = self.store.saved_activity(list(activity), as_of)
         live = [(job, record) for job, record in unsaved if job.job_id not in saved]
         return live, {job.job_id: activity[job.job_id] for job, _ in live}
 
@@ -1041,7 +1045,7 @@ class Engine:
                 events = [parse_run_event(raw) for raw in payloads.pop(job.job_id, ())]
                 derived = derive_job_activity(events, phase=job.phase, now=now)
                 activity[job.job_id] = derived
-                if any(event.type in FINAL_EVENT_TYPES for event in events):
+                if any(ev.type in FINAL_EVENT_TYPES and ev.ts <= now for ev in events):
                     final[job.job_id] = derived
             del payloads
             self.store.save_activity(final)

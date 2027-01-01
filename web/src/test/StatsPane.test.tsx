@@ -38,12 +38,12 @@ describe("Statistics pane", () => {
     vi.stubGlobal("fetch", async (url: string) => {
       const { origin, pathname } = new URL(url, location.origin);
       if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
-      return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job], total: 1 });
+      return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job], total: 1, as_of: job.created_at });
     });
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
     expect(screen.getByText("Local job")).toBeTruthy();
-    expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
+    expect((await screen.findByText("Avg Retro")).nextElementSibling?.textContent).toBe("—");
   });
 
   it("pages, sorts and searches every job, merging devices in the chosen order", async () => {
@@ -52,23 +52,30 @@ describe("Statistics pane", () => {
       engine_seconds: 0, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0,
     });
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
-    // Each server already returns its rows in the requested order.
+    // Each server already returns its rows in the requested order, as of the requested time.
     const byCost = {
       local: [...Array.from({ length: 60 }, (_, n) => row(`local-${n}`, 100 - n)), row("local-free", null)],
       peer: [row("peer-a", 95.5), row("peer-b", 42.5), row("peer-free", null)],
     };
     const urls: URL[] = [];
+    let now = "2026-01-02T00:00:00Z";
     vi.stubGlobal("fetch", async (raw: string) => {
       const url = new URL(raw, location.origin);
       urls.push(url);
-      if (url.pathname === "/api/stats/summary") return jsonResponse(noTotals);
-      const rows = url.origin === peer.baseUrl ? byCost.peer : byCost.local;
+      const as_of = url.searchParams.get("as_of") ?? now;
+      const rows = (url.origin === peer.baseUrl ? byCost.peer : byCost.local).filter((r) => r.created_at < as_of);
+      if (url.pathname === "/api/stats/summary") {
+        return jsonResponse({ ...noTotals, phases: [{ phase: "completed", jobs: rows.length, flags: {} }] });
+      }
       const offset = Number(url.searchParams.get("offset"));
-      return jsonResponse({ stats: rows.slice(offset, offset + 50), total: rows.length });
+      return jsonResponse({ stats: rows.slice(offset, offset + 50), total: rows.length, as_of });
     });
     render(<StatsPane devices={[makeLocalDevice(), peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     const titles = () => screen.queryAllByRole("link").map((a) => a.textContent);
     await screen.findByText("1–50 of 64");
+    // Jobs created while the pane is open stay out of both its rows and its totals.
+    byCost.local.unshift({ ...row("local-new", 200), created_at: now });
+    now = "2026-01-03T00:00:00Z";
     fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
     await waitFor(() => expect(titles().slice(4, 7)).toEqual(["local-4", "peer-a", "local-5"]));
     expect(screen.getByRole("button", { name: "Sort by cost" }).closest("th")!.ariaSort).toBe("descending");
@@ -77,12 +84,16 @@ describe("Statistics pane", () => {
     expect(titles()).toEqual([
       ...Array.from({ length: 9 }, (_, n) => `local-${49 + n}`), "peer-b", "local-58", "local-59", "local-free", "peer-free",
     ]);
+    expect(screen.getByText("Jobs", { selector: ".stat-tile *" }).nextElementSibling?.textContent).toBe("64");
 
     fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
-    await waitFor(() => expect(urls.at(-1)!.search).toContain("sort=cost&descending=false&offset=0"));
+    await waitFor(() => expect(urls.at(-1)!.search).toMatch(/sort=cost&descending=false&.*offset=0/));
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: " retry " } });
     await waitFor(() => expect(urls.filter((u) => u.searchParams.get("search") === "retry").map((u) => u.pathname).sort())
       .toEqual(["/api/stats", "/api/stats", "/api/stats/summary", "/api/stats/summary"]));
+    // The server rejects any other parameter.
+    expect([...new Set(urls.flatMap((u) => [...u.searchParams.keys()]))].sort())
+      .toEqual(["as_of", "descending", "limit", "offset", "search", "sort"]);
   });
 
   it("accepts stats serialized by the coding plugin", () => {
@@ -160,7 +171,7 @@ describe("Statistics pane", () => {
           if (failStats) return jsonResponse({ error: "boom" }, 500);
           if (url.startsWith("/api/stats/summary")) return jsonResponse(url.includes("since=") ? noTotals : totals);
           statsUrls.push(url);
-          return jsonResponse({ stats: stats.toReversed(), total: stats.length });
+          return jsonResponse({ stats: stats.toReversed(), total: stats.length, as_of: "2026-01-09T00:00:00Z" });
         }
         const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
         if (job) return jsonResponse({ ...job, pending_waits: [] });
@@ -188,6 +199,7 @@ describe("Statistics pane", () => {
     expect(rows.map((r) => within(r).getByRole("img").getAttribute("aria-label"))).toEqual([
       "Ongoing", "Abandoned", "Failed", "Merged with issue", "Completed",
     ]);
+    await screen.findByText("Avg Retro");
     const counts = [...document.querySelectorAll(".stats-count")].map((c) => c.textContent);
     expect(counts).toEqual(["Completed900", "Merged with issue3", "Failed2", "Abandoned3", "Ongoing2"]);
     const tiles = [...document.querySelectorAll(".stat-tile-value")].map((t) => t.textContent);
@@ -234,7 +246,7 @@ describe("Statistics pane", () => {
     fireEvent.click(screen.getByRole("button", { name: "7d" }));
     expect((await screen.findByRole("alert")).textContent).toContain("Could not load jobs from Local");
     expect(screen.queryByText(/No jobs match/)).toBeNull();
-    expect(screen.queryByText("Engine time")).toBeNull();
+    await waitFor(() => expect(screen.queryByText("Engine time")).toBeNull());
     failStats = false;
     fireEvent.click(screen.getByRole("button", { name: "All" }));
     const shippedLink = await screen.findByRole("link", { name: "Shipped" });

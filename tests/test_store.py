@@ -8,6 +8,7 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -31,7 +32,7 @@ from castle_steward_engine import (
     Phase,
     SchemaVersionError,
 )
-from castle_steward_engine.db import all_metadata
+from castle_steward_engine.db import all_metadata, utc_now
 from castle_steward_engine.devices import DeviceStore
 from castle_steward_engine.errors import InvalidDeviceError
 from castle_steward_engine.runtime.checkpoints import open_checkpointer_conn
@@ -436,6 +437,22 @@ def test_waits_and_replies_are_recorded_only_with_their_events(tmp_path: Path) -
         assert recorded == ["job_created", "wait_opened", "reply_recorded"]
 
 
+def _turn(job_id: UUID, cost_usd: float, attempt: int = 1) -> TurnRecord:
+    fields: dict[str, Any] = dict.fromkeys(
+        ("turn_key", "node", "session_name", "al_handle", "al_invocation_id", "prompt_path"), "x"
+    )
+    return TurnRecord(
+        **fields,
+        job_id=job_id,
+        attempt=attempt,
+        turn_index=0,
+        status=TurnStatus.COMPLETED,
+        created_at=utc_now(),
+        completed_at=utc_now(),
+        cost_usd=cost_usd,
+    )
+
+
 def _seed_stats_jobs(store: Store) -> list[UUID]:
     """Add 12 jobs: every third is abandoned, and the last three stay open."""
     ids = [uuid4() for _ in range(12)]
@@ -445,14 +462,7 @@ def _seed_stats_jobs(store: Store) -> list[UUID]:
         store.append_event(jid, JobEvent, type="job_started")
         stats: dict[str, Any] = {"merged": n % 4 < 2, "n": n}
         store.save_checkpoint_summary(jid, CheckpointSummary(workflow_stats=stats))
-        turn: dict[str, Any] = {
-            **dict.fromkeys(("turn_key", "node", "session_name", "al_handle"), "x"),
-            **dict.fromkeys(("al_invocation_id", "prompt_path", "created_at"), "x"),
-        }
-        status, cost = TurnStatus.COMPLETED, n / 4
-        store.create_turn(
-            TurnRecord(job_id=jid, attempt=1, turn_index=0, status=status, cost_usd=cost, **turn)
-        )
+        store.create_turn(_turn(jid, n / 4))
         for rater in ("a", "b")[: n % 3]:
             rating: dict[str, Any] = {"kind": "r", "rubric_version": 1, "summary": "ok"}
             agent = AgentSpec(agent="codex", model="m")
@@ -524,6 +534,38 @@ def test_stats_pages_follow_one_order_across_every_job(
         assert paged == [row.job_id for row in rows] and set(paged) == set(ids)
 
 
+def test_as_of_keeps_rows_and_totals_while_jobs_change(tmp_path: Path) -> None:
+    sorts = [sort for sort in JobSort if sort != JobSort.UPDATED]
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        store = engine.store
+        ids = _seed_stats_jobs(store)
+        running = ids[11]
+        as_of = datetime.now(UTC)
+
+        def view() -> list[Any]:
+            total = engine.stats_summary(as_of=as_of)
+            rows = [row for sort in sorts for row in engine.stats(sort=sort, as_of=as_of)]
+            return [
+                [(r.job_id, r.cost_usd, r.engine_seconds, r.evaluations) for r in rows],
+                (total.cost_usd, total.engine_seconds, total.evaluations),
+                sum(phase.jobs for phase in total.phases),
+            ]
+
+        with store.job_lock(running):
+            before = view()
+            store.mark_ended(running)
+            store.append_event(running, JobEvent, type="job_completed")
+        _seed_stats_jobs(store)
+        store.create_turn(_turn(ids[10], 99, attempt=2))
+        agent, scores = AgentSpec(agent="codex", model="m"), {"x": 9.0}
+        late = Evaluation(
+            kind="r", rubric_version=1, rater="c", agent=agent, scores=scores, summary="ok"
+        )
+        store.sync_evaluations(ids[10], [late])
+        assert engine.stats_summary() != engine.stats_summary(as_of=as_of)
+        assert view() == before
+
+
 def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         ids = [add_job(engine.store) for _ in range(3)]
@@ -575,15 +617,19 @@ def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -
         store.list_active_jobs()
         store.list_open_waits()
         engine.stats_summary()
+        engine.stats(sort=JobSort.ENGINE_TIME)
         with closing(sqlite3.connect(store.db_path)) as conn:
             steps = [
                 row[3]
                 for sql, params in statements
-                if sql.startswith("SELECT")
+                if sql.startswith(("SELECT", "WITH"))
                 for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)
             ]
         scans = [step for step in steps if re.match(r"SCAN (jobs|waits|turns|events)\b", step)]
         assert scans and all("INDEX" in step for step in scans), scans
+        # Activity that is not saved yet is looked up, not searched again for every job.
+        live = [step for step in steps if re.match(r"(SCAN|SEARCH) (live|json_each)\b", step)]
+        assert any(step.startswith("SEARCH live USING AUTOMATIC") for step in live), live
 
 
 def _query_params(store: Store) -> list[tuple[Any, ...]]:

@@ -83,6 +83,7 @@ class StatsSummary(BaseModel):
 
 @dataclass
 class _ActivityClock:
+    now: datetime
     engine_seconds: float = 0.0
     human_wait_seconds: float = 0.0
     in_run: bool = False
@@ -92,6 +93,7 @@ class _ActivityClock:
     last_ts: datetime | None = None
 
     def accrue(self, ts: datetime) -> None:
+        ts = min(ts, self.now)
         if self.last_ts is not None:
             elapsed = max((ts - self.last_ts).total_seconds(), 0.0)
             if self.open_waits and not self.suspended:
@@ -130,9 +132,10 @@ def derive_job_activity(events: Iterable[RunEvent], *, phase: Phase, now: dateti
     Engine time runs from `job_started` until the run closes (`job_waiting`, `job_queued`,
     `job_paused`, `job_failed`, `job_completed`, or `job_abandoned`) and pauses while any human
     wait is open. Human wait time is the wall-clock union of open waits while the job is active
-    (suspended while paused, failed, or ended). Open intervals on live jobs count up to `now`.
+    (suspended while paused, failed, or ended). Nothing after `now` counts, so a past `now` gives
+    the times as they were then.
     """
-    clock = _ActivityClock()
+    clock = _ActivityClock(now)
     for ev in events:
         clock.apply(ev)
 

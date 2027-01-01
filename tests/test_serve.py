@@ -382,18 +382,21 @@ def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
             assert client.get(f"/api/jobs?{query}").status_code == 422
         assert client.get("/api/groups").json() == {"groups": [{"name": "grp", "ended_jobs": 1}]}
 
-        # A snapshot keeps later pages steady while more jobs end or start.
-        as_of = {
-            path: client.get(path, params=params).json()["as_of"]
-            for path, params in (("/api/jobs", {"ended": "true"}), ("/api/stats", {}))
-        }
+        # Later pages can repeat `as_of` to stay steady while more jobs end or start.
+        as_of = client.get("/api/stats").json()["as_of"]
         sup.engine.abandon(UUID(open_id))
         sup.engine.start("demo", {"name": "later"})
-        ended_page = {"ended": "true", "ended_before": as_of["/api/jobs"]}
-        assert client.get("/api/jobs", params=ended_page).json()["total"] == 1
-        assert client.get("/api/jobs?ended=true").json()["total"] == 2
-        stats_page = {"until": as_of["/api/stats"]}
-        assert client.get("/api/stats", params=stats_page).json()["total"] == 2
+        for path, then, now in (
+            ("/api/jobs?ended=true", 1, 2),
+            ("/api/jobs?ended=false", 1, 1),
+            ("/api/stats?", 2, 3),
+        ):
+            page = client.get(f"{path}&as_of={as_of}").json()
+            assert (page["total"], page["as_of"]) == (then, as_of)
+            assert client.get(path).json()["total"] == now
+        assert _ids(f"ended=false&as_of={as_of}") == [open_id]
+        totals = client.get(f"/api/stats/summary?as_of={as_of}").json()
+        assert sum(phase["jobs"] for phase in totals["phases"]) == 2
 
 
 @pytest.mark.usefixtures("isolate_git_env")

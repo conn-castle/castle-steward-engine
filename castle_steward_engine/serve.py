@@ -197,7 +197,7 @@ class WorkflowsResponse(_Response):
 class JobsResponse(_Response):
     jobs: list[JobSummary]
     total: int | None  # every matching job, or `None` when filtering by phase
-    as_of: datetime  # send as `ended_before` so jobs that end later do not shift the next pages
+    as_of: datetime  # send it back for the next pages, so later changes do not shift them
     limit: int
     offset: int
 
@@ -221,7 +221,7 @@ class WaitsResponse(_Response):
 class StatsResponse(_Response):
     stats: list[JobStats]
     total: int  # every matching job
-    as_of: datetime  # send as `until` so jobs created later do not shift the next pages
+    as_of: datetime  # send it back for the next pages and the totals, so later changes do not show
 
 
 class LauncherResponse(_Response):
@@ -277,7 +277,7 @@ class _JobsQuery(BaseModel):
     workflow: str | None = None
     search: _SearchText | None = None
     ended: bool | None = None
-    ended_before: AwareDatetime | None = None
+    as_of: AwareDatetime | None = None
     related_to: UUID | None = None
     # The other orders need activity that this endpoint does not derive.
     sort: Literal[JobSort.CREATED, JobSort.UPDATED, JobSort.COST] = JobSort.CREATED
@@ -301,10 +301,14 @@ class _StatsSummaryQuery(BaseModel):
     search: _SearchText | None = None
     since: AwareDatetime | None = None
     until: AwareDatetime | None = None
+    as_of: AwareDatetime | None = None
 
 
 class _StatsQuery(_StatsSummaryQuery):
-    sort: JobSort = JobSort.CREATED
+    # `as_of` cannot give an open job's earlier `updated_at`.
+    sort: Literal[
+        JobSort.CREATED, JobSort.COST, JobSort.ENGINE_TIME, JobSort.HUMAN_WAIT, JobSort.RATING
+    ] = JobSort.CREATED
     descending: bool = True
     rating_kind: str | None = None  # the evaluations that `sort=rating` averages
     limit: int | None = Field(default=None, ge=1, le=500)
@@ -609,10 +613,8 @@ class _ApiHandlers:
 
     async def get_jobs(self, request: Request) -> Response:
         query = _validate_query(_JobsQuery, request)
-        as_of = datetime.now(UTC)
-        params = dict(query)
-        if query.ended:
-            params["ended_before"] = query.ended_before or as_of
+        as_of = query.as_of or datetime.now(UTC)
+        params = {**dict(query), "as_of": as_of}
         jobs = await run_in_threadpool(self._supervisor.list_jobs, **params)
         # Only per-job locks can tell some phases apart, so counting them would read every open job.
         total = await self._count_jobs(params) if query.phase is None else None
@@ -742,8 +744,8 @@ class _ApiHandlers:
 
     async def get_stats(self, request: Request) -> Response:
         query = _validate_query(_StatsQuery, request)
-        as_of = datetime.now(UTC)
-        params = {**dict(query), "until": query.until or as_of}
+        as_of = query.as_of or datetime.now(UTC)
+        params = {**dict(query), "as_of": as_of}
         rows = await run_in_threadpool(self._supervisor.stats, **params)
         total = await self._count_jobs(params)
         return _json(StatsResponse(stats=rows, total=total, as_of=as_of))

@@ -1,5 +1,5 @@
 import type { HistoryQuery, RunEvent, StatsOrder } from "./view-types";
-import { SSE_TYPES } from "./format";
+import { SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
   DeviceSummary,
@@ -94,7 +94,7 @@ export const PAGE_SIZE = 50;
 export interface PageRequest {
   offset: number;
   limit: number;
-  /** The `asOf` of this device's first page, so newer jobs do not shift later pages. */
+  /** The time to show the list as of, or `null` for now. */
   asOf: string | null;
   signal: AbortSignal;
 }
@@ -103,6 +103,7 @@ export interface ServerPage<T> {
   rows: T[];
   /** Every matching row on the server. */
   total: number;
+  /** The server time these rows describe. Later pages send it, so changes do not shift them. */
   asOf: string;
 }
 
@@ -123,30 +124,34 @@ async function fetchJobs(
   return api<JobsResponse>("GET", withQuery("/api/jobs", params), undefined, baseUrl, signal);
 }
 
-/** Every matching job. The first page gives the total, so the rest load together. */
+/** Every matching job as of the first page, whose total lets the rest load together. */
 async function fetchAllJobs(
   baseUrl: string,
   params: Parameters<typeof withQuery>[1],
 ): Promise<JobSummary[]> {
-  const load = (offset: number) => fetchJobs(baseUrl, { ...params, limit: MAX_PAGE_SIZE, offset });
-  const first = await load(0);
+  const load = (offset: number, asOf: string | null) =>
+    fetchJobs(baseUrl, { ...params, as_of: asOf, limit: MAX_PAGE_SIZE, offset });
+  const first = await load(0, null);
   const offsets: number[] = [];
   for (let n = MAX_PAGE_SIZE; n < (first.total ?? 0); n += MAX_PAGE_SIZE) offsets.push(n);
-  const pages = [first, ...(await Promise.all(offsets.map(load)))];
-  // A job created meanwhile can shift a row onto the next page too.
-  return [...new Map(pages.flatMap((p) => p.jobs).map((job) => [job.job_id, job])).values()];
+  const rest = await Promise.all(offsets.map((offset) => load(offset, first.as_of)));
+  return [first, ...rest].flatMap((page) => page.jobs);
 }
 
-export const fetchOpenJobs = (baseUrl: string) => fetchAllJobs(baseUrl, { ended: false });
+export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
+  const jobs = await fetchAllJobs(baseUrl, { ended: false });
+  // Later pages still list the jobs that have ended since the first one.
+  return jobs.filter((job) => !TERMINAL.has(job.phase));
+}
 
 export async function fetchEndedJobs(
   baseUrl: string,
   query: HistoryQuery,
-  { signal, asOf, ...page }: PageRequest,
+  { signal, asOf, offset, limit }: PageRequest,
 ): Promise<ServerPage<JobSummary>> {
   // A sleeping peer can look live while never answering. Do not let it hold up the others.
   const limited = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-  const res = await fetchJobs(baseUrl, { ended: true, ended_before: asOf, ...query, ...page }, limited);
+  const res = await fetchJobs(baseUrl, { ended: true, as_of: asOf, ...query, offset, limit }, limited);
   return { rows: res.jobs, total: res.total ?? 0, asOf: res.as_of };
 }
 
@@ -304,21 +309,24 @@ export type StatsScope = { group: string | null; since: string | null; search: s
 export function fetchStatsSummary(
   baseUrl: string,
   scope: StatsScope,
+  asOf: string,
   signal: AbortSignal,
 ): Promise<StatsSummary> {
-  return api("GET", withQuery("/api/stats/summary", scope), undefined, baseUrl, signal);
+  const path = withQuery("/api/stats/summary", { ...scope, as_of: asOf });
+  return api("GET", path, undefined, baseUrl, signal);
 }
 
 export async function fetchStats(
   baseUrl: string,
   query: StatsScope & StatsOrder,
-  { signal, asOf, ...page }: PageRequest,
+  { signal, asOf, offset, limit }: PageRequest,
 ): Promise<ServerPage<JobStats>> {
   const path = withQuery("/api/stats", {
     ...query,
     rating_kind: query.sort === "rating" ? RETROSPECTIVE : null,
-    until: asOf,
-    ...page,
+    as_of: asOf,
+    offset,
+    limit,
   });
   const res = await api<StatsResponse>("GET", path, undefined, baseUrl, signal);
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");

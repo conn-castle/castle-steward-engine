@@ -48,11 +48,15 @@ function installMockEventSource(opts: DashboardOptions) {
 interface DashboardOptions {
   devices?: Pick<DeviceSummary, "device_id" | "name" | "url">[];
   /** Served newest first, as listed. */
-  jobs?: Pick<JobStatus, "job_id" | "title" | "pending_waits" | "phase" | "group" | "parent_job_id" | "updated_at">[];
+  jobs?: Pick<JobStatus, "job_id" | "title" | "pending_waits" | "phase" | "group" | "parent_job_id" | "created_at" | "updated_at">[];
   offlineOrigin?: string;
   omitReconnectReady?: boolean;
   respond?: (url: string, method: string) => Response | Promise<Response> | undefined;
 }
+
+const JOB_PARAMS = new Set([
+  "group", "search", "ended", "related_to", "sort", "descending", "as_of", "offset", "limit",
+]);
 
 export function mockDashboard(options: DashboardOptions = {}) {
   const streams = installMockEventSource(options);
@@ -88,10 +92,15 @@ export function mockDashboard(options: DashboardOptions = {}) {
     const jobs = url.startsWith("/") ? options.jobs ?? [] : [];
     if (parsed.pathname === "/api/jobs") {
       const query = Object.fromEntries(parsed.searchParams);
+      const unknown = Object.keys(query).filter((name) => !JOB_PARAMS.has(name));
+      if (unknown.length > 0) return jsonResponse({ message: `Unknown parameters: ${unknown.join()}` }, 422);
+      // The newest change stands in for the server's clock.
+      const asOf = query.as_of ?? jobs.map((j) => j.updated_at).sort().at(-1) ?? "2026-01-01T00:00:00Z";
+      const hasEnded = (j: (typeof jobs)[number]) => TERMINAL.has(j.phase) && j.updated_at <= asOf;
       const parentId = jobs.find((j) => j.job_id === query.related_to)?.parent_job_id;
       const matching = jobs.filter((j) =>
-        (!query.ended || TERMINAL.has(j.phase) === (query.ended === "true")) &&
-        (!query.ended_before || j.updated_at <= query.ended_before) &&
+        j.created_at <= asOf &&
+        (!query.ended || hasEnded(j) === (query.ended === "true")) &&
         (!query.group || j.group === query.group) &&
         (!query.search || Boolean(j.title?.includes(query.search))) &&
         (!query.related_to || j.parent_job_id === query.related_to || j.job_id === parentId));
@@ -100,8 +109,7 @@ export function mockDashboard(options: DashboardOptions = {}) {
       return jsonResponse({
         jobs: matching.slice(offset, offset + Number(query.limit)),
         total: matching.length,
-        // The newest change stands in for the server's clock.
-        as_of: jobs.map((j) => j.updated_at).sort().at(-1),
+        as_of: asOf,
       });
     }
     if (parsed.pathname === "/api/groups") {

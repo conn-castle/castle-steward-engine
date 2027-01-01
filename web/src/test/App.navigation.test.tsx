@@ -211,11 +211,26 @@ describe("App navigation and job selection", () => {
     location.hash = `#job=${parent.job_id}`;
     render(<App />);
     await screen.findByText("1200 child jobs");
-    expect(pager()).toBe("1–50 of 1,201");
+    await waitFor(() => expect(pager()).toBe("1–50 of 1,201"));
     expect(titles()).toEqual(children.slice(0, 50).map((j) => j.title));
     expect(fetched.filter((url) => url.startsWith("GET /api/jobs?ended=false"))).toHaveLength(3);
     click("Next");
     expect(titles()).toEqual(children.slice(50, 100).map((j) => j.title));
+  });
+
+  it("keeps every open job when another ends while the list loads", async () => {
+    const jobs = Array.from({ length: 501 }, (_, n) => makeJob(ended(n, "", 0).job_id, `Open ${n}`, { phase: "failed" }));
+    mockDashboard({
+      jobs,
+      respond(url) {
+        if (url.includes("offset=500")) Object.assign(jobs[0], { phase: "completed", updated_at: "2026-01-03T00:00:00Z" });
+        return undefined;
+      },
+    });
+    render(<App />);
+    await waitFor(() => expect(pager()).toBe("1–50 of 500"));
+    fireEvent.change(list().getByRole("searchbox"), { target: { value: "Open 500" } });
+    expect(titles()).toEqual(["Open 500"]);
   });
 
   it("searches open jobs by every word or the start of the ID", async () => {

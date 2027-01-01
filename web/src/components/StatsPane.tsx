@@ -294,18 +294,22 @@ function totalStats(summaries: StatsSummary[]) {
   return { statuses, tiles };
 }
 
-/** Totals for every job in scope, added up across devices. */
-function useTotals(devices: DeviceInfo[], scope: StatsScope) {
+/** Totals for every job in scope, added up across devices as of the time their rows describe. */
+function useTotals(devices: DeviceInfo[], scope: StatsScope, asOf: Record<string, string> | null) {
   const [loaded, setLoaded] = useState<{ key: string; summaries: StatsSummary[]; errors: string[] } | null>(null);
   // Device objects are replaced on every live refresh; refetch only when the set changes.
-  const key = JSON.stringify([devices.map((d) => d.id), scope]);
+  const key = JSON.stringify([asOf, scope]);
   const latestRef = useRef({ devices, scope });
   latestRef.current = { devices, scope };
   useEffect(() => {
-    const { devices, scope } = latestRef.current;
+    if (!asOf) return;
+    const { scope } = latestRef.current;
+    const devices = latestRef.current.devices.filter((d) => d.id in asOf);
     const controller = new AbortController();
     void Promise.allSettled(
-      devices.map((device) => fetchStatsSummary(device.baseUrl, scope, controller.signal)),
+      devices.map((device) =>
+        fetchStatsSummary(device.baseUrl, scope, asOf[device.id], controller.signal),
+      ),
     ).then((results) => {
       if (controller.signal.aborted) return;
       setLoaded({
@@ -363,7 +367,7 @@ export function StatsPane({
       fetchStats(device.baseUrl, { group, since, search, ...order }, page),
     compare: compareBy(SORT_VALUES[order.sort], order.descending),
   });
-  const totals = useTotals(devices, { group, since, search });
+  const totals = useTotals(devices, { group, since, search }, pages.asOf);
   const rows = useMemo(
     () =>
       pages.rows.map(({ device, row: job }): StatsRow => {
