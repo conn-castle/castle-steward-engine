@@ -132,9 +132,16 @@ class JobRecord(StoreBase, table=True):
             sqlite_where=text("ended_at IS NULL AND lock_path IS NOT NULL"),
         ),
         Index("ix_jobs_parent", "parent_job_id", "parent_task_id"),
-        Index("ix_jobs_created_at", "created_at", "job_id"),
+        # `ended_at` lets deep history pages skip earlier rows without reading each job.
+        Index("ix_jobs_created_at", "created_at", "job_id", "ended_at"),
         Index("ix_jobs_open", "created_at", "job_id", sqlite_where=text("ended_at IS NULL")),
-        Index("ix_jobs_ended", "updated_at", "job_id", sqlite_where=text("ended_at IS NOT NULL")),
+        Index(
+            "ix_jobs_ended",
+            "updated_at",
+            "job_id",
+            "ended_at",
+            sqlite_where=text("ended_at IS NOT NULL"),
+        ),
         # Covers search, statistics and group counts, which would otherwise read every wide job row.
         Index(
             "ix_jobs_group",
@@ -907,7 +914,8 @@ class Store:
             conditions.append(col(JobRecord.workflow) == workflow)
         # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
         since, until = filters.get("since"), filters.get("until")
-        for name, bound in (("since", since), ("until", until)):
+        ended_before = filters.get("ended_before")
+        for name, bound in (("since", since), ("until", until), ("ended_before", ended_before)):
             if bound is not None and (bound.tzinfo is None or bound.utcoffset() is None):
                 raise ValueError(f"{name} must be timezone-aware")
         if since is not None:
@@ -930,6 +938,8 @@ class Store:
         if (ended := filters.get("ended")) is not None:
             ended_at = col(JobRecord.ended_at)
             conditions.append(ended_at.is_not(None) if ended else ended_at.is_(None))
+        if ended_before is not None:
+            conditions.append(col(JobRecord.ended_at) < ended_before.astimezone(UTC).isoformat())
         if (related_to := filters.get("related_to")) is not None:
             parent = select(JobRecord.parent_job_id).where(job_id == related_to)
             conditions.append(
@@ -942,7 +952,7 @@ class Store:
 
     @staticmethod
     def _job_sort_key(
-        sort: JobSort, live_activity: Mapping[UUID, JobActivity]
+        sort: JobSort, rating_kind: str | None, live_activity: Mapping[UUID, JobActivity]
     ) -> SQLColumnExpression[Any]:
         job_id = col(JobRecord.job_id)
         if sort == JobSort.CREATED:
@@ -959,6 +969,8 @@ class Store:
             rating = select(func.avg(score.scalar_subquery())).where(
                 col(EvaluationRecord.job_id) == job_id
             )
+            if rating_kind is not None:
+                rating = rating.where(col(EvaluationRecord.kind) == rating_kind)
             return rating.scalar_subquery()
         engine_time = sort == JobSort.ENGINE_TIME
         saved = select(
@@ -993,6 +1005,7 @@ class Store:
         phase: Phase | None = None,
         sort: JobSort = JobSort.CREATED,
         descending: bool = True,
+        rating_kind: str | None = None,
         live_activity: Mapping[UUID, JobActivity] | None = None,
         activity_unsaved: bool = False,
         limit: int | None = None,
@@ -1001,7 +1014,8 @@ class Store:
     ) -> list[tuple[JobSummary, JobRecord]]:
         """Pair each summary with the job row already read for its checkpoint data.
 
-        Sorting by engine time or human wait uses `saved_activity`, then `live_activity`.
+        Sorting by rating averages only evaluations of `rating_kind`, if given. Sorting by engine
+        time or human wait uses `saved_activity`, then `live_activity`.
         `activity_unsaved` selects the jobs without `saved_activity`. The rows omit `input_json`,
         which can be large.
         """
@@ -1010,7 +1024,7 @@ class Store:
         if limit is not None and limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
         job_id = col(JobRecord.job_id)
-        key = self._job_sort_key(sort, live_activity or {})
+        key = self._job_sort_key(sort, rating_kind, live_activity or {})
         stmt = (
             select(JobRecord)
             .options(defer(cast(Any, JobRecord.input_json), raiseload=True))

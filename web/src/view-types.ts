@@ -37,7 +37,7 @@ export interface DeviceInfo {
   baseUrl: string;
   status: DeviceStatus;
   loaded: boolean;
-  /** Every open job, and the ended jobs that this page has watched or opened. */
+  /** Every open job. */
   jobs: JobSummary[];
   groups: GroupSummary[];
   openWaits: OpenWait[];

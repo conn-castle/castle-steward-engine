@@ -18,7 +18,8 @@ export function JobList({
   sortBy,
   search,
   filteredDevice,
-  historyPages,
+  isHistory,
+  pages,
   selectedDeviceId,
   selectedJobId,
   statsOpen,
@@ -35,8 +36,9 @@ export function JobList({
   sortBy: SortBy;
   search: string;
   filteredDevice: DeviceInfo | null;
-  /** The pages that `jobs` come from when this view shows history. */
-  historyPages: Pages<unknown> | null;
+  isHistory: boolean;
+  /** The pages that `jobs` come from. */
+  pages: Pages<unknown>;
   selectedDeviceId: string | null;
   selectedJobId: string | null;
   statsOpen: boolean;
@@ -67,7 +69,7 @@ export function JobList({
     };
   }, [sortOpen]);
 
-  const sorts = (Object.keys(SORT_LABELS) as SortBy[]).filter((k) => !historyPages || k !== "wait_age");
+  const sorts = (Object.keys(SORT_LABELS) as SortBy[]).filter((k) => !isHistory || k !== "wait_age");
   const sort = sorts.includes(sortBy) ? sortBy : "updated";
   const isGroup = scope.startsWith("group:");
   const baseHeading = SCOPE_HEADINGS[scope] || scope.slice(6);
@@ -117,9 +119,6 @@ export function JobList({
       </a>
     );
   });
-  const content = rows.length > 0 ? rows : (
-    <div className="empty-list">{search.trim() ? "No jobs match this search." : "No jobs in this view."}</div>
-  );
 
   return (
     <section className="list-pane" aria-label="Job list">
@@ -195,13 +194,15 @@ export function JobList({
       <div className="list-search">
         <SearchBox label="Search jobs" value={search} onSearch={onSearch} />
       </div>
-      {historyPages ? (
-        <PagedList className="list-scroll" pages={historyPages}>
-          {historyPages.loading || historyPages.errors.length > 0 ? rows : content}
-        </PagedList>
-      ) : (
-        <div className="list-scroll">{content}</div>
-      )}
+      <PagedList className="list-scroll" pages={pages}>
+        {rows.length > 0 || pages.loading || pages.errors.length > 0 ? (
+          rows
+        ) : (
+          <div className="empty-list">
+            {search.trim() ? "No jobs match this search." : "No jobs in this view."}
+          </div>
+        )}
+      </PagedList>
     </section>
   );
 }

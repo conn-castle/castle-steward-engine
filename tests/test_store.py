@@ -524,6 +524,18 @@ def test_stats_pages_follow_one_order_across_every_job(
         assert paged == [row.job_id for row in rows] and set(paged) == set(ids)
 
 
+def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = [add_job(engine.store) for _ in range(3)]
+        rate: dict[str, Any] = {"rubric_version": 1, "rater": "a", "summary": "ok"}
+        agent = AgentSpec(agent="codex", model="m")
+        for jid, kind, score in ((ids[0], "other", 10), (ids[1], "retro", 3), (ids[2], "retro", 7)):
+            rating = Evaluation(kind=kind, agent=agent, scores={"x": score}, **rate)
+            engine.store.sync_evaluations(jid, [rating])
+        rows = engine.stats(sort=JobSort.RATING, rating_kind="retro")
+        assert [row.job_id for row in rows] == [ids[2], ids[1], ids[0]]
+
+
 def test_search_matches_every_word_literally(tmp_path: Path) -> None:
     with closing(Store(tmp_path)) as store:
         fix = add_job(store, title="Fix 100% CPU", group_name="repo-a", workflow="code")

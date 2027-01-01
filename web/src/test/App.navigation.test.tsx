@@ -6,6 +6,19 @@ import { makeJob, textWait } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("App navigation and job selection", () => {
+  const ended = (n: number, title: string, minutesAgo: number) => {
+    const time = new Date(Date.UTC(2026, 0, 2) - minutesAgo * 60_000).toISOString();
+    return makeJob(`33333333-3333-4333-8333-${String(n).padStart(12, "0")}`, title, {
+      phase: "completed", created_at: time, updated_at: time, ended_at: time,
+    });
+  };
+  const list = () => within(screen.getByRole("region", { name: "Job list" }));
+  const titles = () => list().queryAllByRole("link").map((a) => a.querySelector(".row-title")!.textContent);
+  const pager = () => list().getByRole("navigation", { name: "Pages" }).querySelector("span")!.textContent;
+  const click = (name: string) => fireEvent.click(list().getByRole("button", { name }));
+  const event = (type: string, job: JobStatus, seq = 1) =>
+    [type, JSON.stringify({ seq, type, job_id: job.job_id, ts: job.updated_at })] as const;
+
   it.each([
     ["Ready to Merge", "ready"], ["Code Review", "input"], ["Needs Judgment", "input"],
     ["Task Check", "warning"], ["Blocked", "blocked"], ["waiting", null],
@@ -77,15 +90,18 @@ describe("App navigation and job selection", () => {
       child(6, "Done", "completed", 0),
     ];
     const other = makeJob(id(4), null, { phase: "queued" });
-    mockDashboard({ jobs: [...children, parent, other, child(5, "Fifth", "failed", 1, 4)] });
+    const { instances } = mockDashboard({ jobs: [...children, parent, other, child(5, "Fifth", "failed", 1, 4)] });
     location.hash = `#job=${id(0)}`;
 
     render(<App />);
     const summary = await screen.findByText("4 child jobs");
     expect(summary.textContent).toBe("4 child jobs3 failed1 completed");
+    children[0].phase = "completed";
+    act(() => instances[0].emit(...event("job_completed", children[0])));
+    await waitFor(() => expect(summary.textContent).toBe("4 child jobs2 failed2 completed"));
     fireEvent.click(summary);
     const links = within(await screen.findByRole("navigation", { name: "Child jobs" })).getAllByRole("link");
-    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedCode · 22222222", "failedLatest", "completedDone"]);
+    expect(links.map((a) => a.textContent)).toEqual(["failedSecond", "failedCode · 22222222", "completedDone", "completedLatest"]);
     fireEvent.click(links[0]);
     await screen.findByRole("heading", { name: "Second" });
     expect(screen.queryByRole("navigation", { name: "Child jobs" })).toBeNull();
@@ -99,12 +115,6 @@ describe("App navigation and job selection", () => {
 
   it("pages, searches and sorts history merged from several devices", async () => {
     const remoteUrl = "https://peer.example.ts.net";
-    const ended = (n: number, title: string, minutesAgo: number) => {
-      const time = new Date(Date.UTC(2026, 0, 2) - minutesAgo * 60_000).toISOString();
-      return makeJob(`33333333-3333-4333-8333-${String(n).padStart(12, "0")}`, title, {
-        phase: "completed", created_at: time, updated_at: time, ended_at: time,
-      });
-    };
     const jobs = Array.from({ length: 120 }, (_, n) => ended(n, `Local ${n}`, n));
     const old = ended(999, "Peer job", 70.5);
     const { instances } = mockDashboard({
@@ -114,14 +124,10 @@ describe("App navigation and job selection", () => {
         if (!url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) return undefined;
         const query = new URL(url).searchParams;
         const found = "Peer job".includes(query.get("search") ?? "") && query.get("offset") === "0";
-        return jsonResponse({ jobs: found ? [old] : [], total: 1 });
+        return jsonResponse({ jobs: found ? [old] : [], total: 1, as_of: old.updated_at });
       },
     });
     render(<App />);
-    const list = within(screen.getByRole("region", { name: "Job list" }));
-    const titles = () => list.queryAllByRole("link").map((a) => a.querySelector(".row-title")!.textContent);
-    const pager = () => list.getByRole("navigation", { name: "Pages" }).querySelector("span")!.textContent;
-    const click = (name: string) => fireEvent.click(list.getByRole("button", { name }));
 
     // Nothing is open, so the dashboard falls back to history and opens its newest job.
     await screen.findByRole("heading", { name: "Local 0" });
@@ -133,31 +139,83 @@ describe("App navigation and job selection", () => {
     click("Next");
     await waitFor(() => expect(pager()).toBe("101–121 of 121"));
     expect(titles()).toEqual(jobs.slice(99).map((j) => j.title));
-    expect(list.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
+    expect(list().getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
     click("Previous");
     await waitFor(() => expect(titles()[21]).toBe("Peer job"));
     click("First");
     await waitFor(() => expect(titles()[0]).toBe("Local 0"));
 
-    // A job that ends while its page is open joins the list.
-    const done = { ...ended(500, "Just finished", 0), updated_at: "2026-01-03T00:00:00Z" };
-    jobs.unshift(done);
-    act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 9, type: "job_completed", job_id: done.job_id, ts: done.updated_at })));
+    // A job that ends joins the first page, but does not shift the pages after it.
+    const finish = (n: number, title: string) => {
+      const done = { ...ended(n, title, 0), updated_at: `2026-01-03T00:00:${n - 500}0Z` };
+      jobs.unshift(done);
+      act(() => instances[0].emit(...event("job_completed", done, n)));
+    };
+    finish(501, "Just finished");
     await waitFor(() => expect(titles()[0]).toBe("Just finished"));
-
     click("Next");
     await waitFor(() => expect(pager()).toBe("51–100 of 122"));
-    const search = list.getByRole("searchbox", { name: "Search jobs" });
+    finish(502, "Finished later");
+    await waitFor(() => expect(screen.getByRole("button", { name: /History/ }).textContent).toContain("122"));
+    expect(titles()[0]).toBe("Local 49");
+    click("Next");
+    await waitFor(() => expect(pager()).toBe("101–122 of 122"));
+    expect(titles()[0]).toBe("Local 98");
+    click("First");
+    await waitFor(() => expect(titles().slice(0, 2)).toEqual(["Finished later", "Just finished"]));
+
+    click("Next");
+    await waitFor(() => expect(pager()).toBe("51–100 of 123"));
+    const search = list().getByRole("searchbox", { name: "Search jobs" });
     fireEvent.change(search, { target: { value: "Local 11" } });
     await waitFor(() => expect(titles()).toEqual(["Local 11", ...Array.from({ length: 10 }, (_, n) => `Local ${110 + n}`)]));
-    fireEvent.click(list.getByRole("option", { name: "Oldest first" }));
+    fireEvent.click(list().getByRole("option", { name: "Oldest first" }));
     await waitFor(() => expect(titles()[0]).toBe("Local 119"));
     fireEvent.change(search, { target: { value: "nothing" } });
-    await list.findByText("No jobs match this search.");
-    fireEvent.click(list.getByRole("option", { name: "Recently updated" }));
+    await list().findByText("No jobs match this search.");
+    fireEvent.click(list().getByRole("option", { name: "Recently updated" }));
     fireEvent.change(search, { target: { value: "" } });
-    await waitFor(() => expect(titles()[0]).toBe("Just finished"));
-    expect(pager()).toBe("1–50 of 122");
+    await waitFor(() => expect(titles()[0]).toBe("Finished later"));
+    expect(pager()).toBe("1–50 of 123");
+  });
+
+  it("can leave a later page that one device failed to load", async () => {
+    const remoteUrl = "https://peer.example.ts.net";
+    const peerJobs = Array.from({ length: 5 }, (_, n) => ended(900 + n, `Peer ${n}`, 900 + n));
+    mockDashboard({
+      devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }],
+      jobs: Array.from({ length: 60 }, (_, n) => ended(n, `Local ${n}`, n)),
+      respond(url) {
+        if (url.startsWith("/api/jobs?") && url.includes("offset=50")) return jsonResponse({ message: "db busy" }, 500);
+        if (url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) {
+          return jsonResponse({ jobs: peerJobs, total: 5, as_of: peerJobs[0].updated_at });
+        }
+      },
+    });
+    render(<App />);
+    await waitFor(() => expect(pager()).toBe("1–50 of 65"));
+    click("Next");
+    await list().findByText(/Could not load jobs from Local: db busy/);
+    expect(titles()).toEqual(peerJobs.map((j) => j.title));
+    expect(pager()).toBe("Page 2");
+    click("Previous");
+    await waitFor(() => expect(pager()).toBe("1–50 of 65"));
+  });
+
+  it("bounds requests and rows for a large open backlog, and lists every child job", async () => {
+    const parent = makeJob("22222222-2222-4222-8222-222222222220", "Batch", { phase: "waiting" });
+    const children = Array.from({ length: 1200 }, (_, n) => ({
+      ...ended(n, `Child ${n}`, n), phase: "failed" as const, ended_at: null, parent_job_id: parent.job_id,
+    }));
+    const { fetched } = mockDashboard({ jobs: [...children, parent] });
+    location.hash = `#job=${parent.job_id}`;
+    render(<App />);
+    await screen.findByText("1200 child jobs");
+    expect(pager()).toBe("1–50 of 1,201");
+    expect(titles()).toEqual(children.slice(0, 50).map((j) => j.title));
+    expect(fetched.filter((url) => url.startsWith("GET /api/jobs?ended=false"))).toHaveLength(3);
+    click("Next");
+    expect(titles()).toEqual(children.slice(50, 100).map((j) => j.title));
   });
 
   it("searches open jobs by every word or the start of the ID", async () => {
@@ -256,6 +314,22 @@ describe("App navigation and job selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to dashboard" }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "Fix header" })).toBeTruthy());
     expect(screen.getByText("feat-header")).toBeTruthy();
+  });
+
+  it("shows Job not found when the last device loads during the lookup", async () => {
+    const remoteUrl = "https://slow.example.ts.net";
+    const missingId = "99999999-9999-4999-8999-999999999999";
+    // Unlike setting location.hash, this does not fire the event that starts a lookup of its own.
+    window.history.replaceState(null, "", `/#job=${missingId}`);
+    const { hold, fetched } = mockDashboard({ devices: [{ device_id: "rem", name: "Slow", url: remoteUrl }] });
+    const releaseJobs = hold(`GET ${remoteUrl}/api/jobs?ended=false&limit=500&offset=0`);
+    const releaseLookup = hold(`GET ${remoteUrl}/api/jobs/${missingId}`);
+    render(<App />);
+    await waitFor(() => expect(fetched).toContain(`GET ${remoteUrl}/api/jobs/${missingId}`));
+    await releaseJobs({ jobs: [], total: 0, as_of: "2026-01-01T00:00:00Z" });
+    expect(screen.queryByText("Job not found")).toBeNull();
+    await releaseLookup({ message: "Not found" }, 404);
+    await screen.findByText("Job not found");
   });
 
   it("renders both transient error banner and job last_error without hiding last_error", async () => {

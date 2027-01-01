@@ -145,6 +145,7 @@ describe("Statistics pane", () => {
       { ...stat(3, "Broke", "failed", { runs: 2 }), workflow: "demo" },
       { ...stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }), workflow: "single-agent-code" },
       stat(5, "In flight", "running", { unexpected: 1 }),
+      { ...stat(6, "Custom merge", "failed", { pr_merged: true }), workflow: "demo" },
     ];
     stats[0].evaluations = [rating("astra", 8), rating("neon", 10)];
     stats[0].evaluations[0].scores.value = 6;
@@ -182,7 +183,8 @@ describe("Statistics pane", () => {
     await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
     expect(statsUrls).toEqual(["/api/stats?sort=created&descending=true&offset=0&limit=50"]);
 
-    const rows = screen.getAllByRole("row").slice(1);
+    const [custom, ...rows] = screen.getAllByRole("row").slice(1);
+    expect(within(custom).getByRole("img").getAttribute("aria-label")).toBe("Merged with issue");
     expect(rows.map((r) => within(r).getByRole("img").getAttribute("aria-label"))).toEqual([
       "Ongoing", "Abandoned", "Failed", "Merged with issue", "Completed",
     ]);

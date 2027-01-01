@@ -14,6 +14,7 @@ import subprocess
 import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -196,6 +197,7 @@ class WorkflowsResponse(_Response):
 class JobsResponse(_Response):
     jobs: list[JobSummary]
     total: int | None  # every matching job, or `None` when filtering by phase
+    as_of: datetime  # send as `ended_before` so jobs that end later do not shift the next pages
     limit: int
     offset: int
 
@@ -219,6 +221,7 @@ class WaitsResponse(_Response):
 class StatsResponse(_Response):
     stats: list[JobStats]
     total: int  # every matching job
+    as_of: datetime  # send as `until` so jobs created later do not shift the next pages
 
 
 class LauncherResponse(_Response):
@@ -274,6 +277,7 @@ class _JobsQuery(BaseModel):
     workflow: str | None = None
     search: _SearchText | None = None
     ended: bool | None = None
+    ended_before: AwareDatetime | None = None
     related_to: UUID | None = None
     # The other orders need activity that this endpoint does not derive.
     sort: Literal[JobSort.CREATED, JobSort.UPDATED, JobSort.COST] = JobSort.CREATED
@@ -302,6 +306,7 @@ class _StatsSummaryQuery(BaseModel):
 class _StatsQuery(_StatsSummaryQuery):
     sort: JobSort = JobSort.CREATED
     descending: bool = True
+    rating_kind: str | None = None  # the evaluations that `sort=rating` averages
     limit: int | None = Field(default=None, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -604,13 +609,21 @@ class _ApiHandlers:
 
     async def get_jobs(self, request: Request) -> Response:
         query = _validate_query(_JobsQuery, request)
-        jobs = await run_in_threadpool(self._supervisor.list_jobs, **dict(query))
+        as_of = datetime.now(UTC)
+        params = dict(query)
+        if query.ended:
+            params["ended_before"] = query.ended_before or as_of
+        jobs = await run_in_threadpool(self._supervisor.list_jobs, **params)
         # Only per-job locks can tell some phases apart, so counting them would read every open job.
-        total = await self._count_jobs(query) if query.phase is None else None
-        return _json(JobsResponse(jobs=jobs, total=total, limit=query.limit, offset=query.offset))
+        total = await self._count_jobs(params) if query.phase is None else None
+        return _json(
+            JobsResponse(
+                jobs=jobs, total=total, as_of=as_of, limit=query.limit, offset=query.offset
+            )
+        )
 
-    async def _count_jobs(self, query: _JobsQuery | _StatsQuery) -> int:
-        filters = query.model_dump(include=set(JobFilters.__annotations__))
+    async def _count_jobs(self, params: dict[str, Any]) -> int:
+        filters = {key: params[key] for key in JobFilters.__annotations__ if key in params}
         return await run_in_threadpool(self._supervisor.count_jobs, **filters)
 
     async def get_groups(self, _request: Request) -> Response:
@@ -729,8 +742,11 @@ class _ApiHandlers:
 
     async def get_stats(self, request: Request) -> Response:
         query = _validate_query(_StatsQuery, request)
-        rows = await run_in_threadpool(self._supervisor.stats, **dict(query))
-        return _json(StatsResponse(stats=rows, total=await self._count_jobs(query)))
+        as_of = datetime.now(UTC)
+        params = {**dict(query), "until": query.until or as_of}
+        rows = await run_in_threadpool(self._supervisor.stats, **params)
+        total = await self._count_jobs(params)
+        return _json(StatsResponse(stats=rows, total=total, as_of=as_of))
 
     async def get_stats_summary(self, request: Request) -> Response:
         query = _validate_query(_StatsSummaryQuery, request)

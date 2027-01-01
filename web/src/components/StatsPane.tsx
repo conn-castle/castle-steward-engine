@@ -4,6 +4,7 @@ import {
   fetchStats,
   fetchStatsSummary,
   parseCodingStats,
+  RETROSPECTIVE,
   type StatsScope,
 } from "../api";
 import {
@@ -29,7 +30,6 @@ type WindowKey = keyof typeof WINDOW_HOURS;
 const STATUS_ORDER = Object.keys(STATS_STATUS_LABELS) as StatsStatus[];
 // Only built-in coding workflows promise coding stats even when the payload is malformed.
 const BUILTIN_CODING = new Set(["code", "ship", "code-and-ship", "single-agent-code"]);
-const RETROSPECTIVE = "pr_retrospective";
 const DASH = "—";
 
 interface StatsRow {
@@ -50,13 +50,12 @@ function retrospective(job: JobStats) {
   return ratings.length ? { ratings, average: mean(ratings.map((r) => r.average)) } : null;
 }
 
-const SORT_VALUES: Record<StatsOrder["sort"], (job: JobStats) => number | null> = {
-  created: (job) => Date.parse(job.created_at),
+const SORT_VALUES: Record<StatsOrder["sort"], (job: JobStats) => number | string | null> = {
+  created: (job) => job.created_at,
   cost: (job) => job.cost_usd,
   engine_time: (job) => job.engine_seconds,
   human_wait: (job) => job.human_wait_seconds,
-  rating: ({ evaluations }) =>
-    evaluations.length ? mean(evaluations.map((e) => mean(Object.values(e.scores)))) : null,
+  rating: (job) => retrospective(job)?.average ?? null,
 };
 
 /** A column header that sorts the whole list on the server. */
@@ -374,7 +373,8 @@ export function StatsPane({
           job,
           coding,
           retro: retrospective(job),
-          status: statsStatus(job.phase, Boolean(coding?.pr_merged)),
+          // The totals count this same field, whatever else the workflow reports.
+          status: statsStatus(job.phase, job.workflow_stats?.pr_merged === true),
         };
       }),
     [pages.rows],

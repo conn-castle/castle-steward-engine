@@ -957,6 +957,7 @@ class Engine:
         *,
         sort: JobSort = JobSort.CREATED,
         descending: bool = True,
+        rating_kind: str | None = None,
         limit: int | None = None,
         offset: int = 0,
         **filters: Unpack[JobFilters],
@@ -967,6 +968,7 @@ class Engine:
         jobs = self.store.list_job_snapshots(
             sort=sort,
             descending=descending,
+            rating_kind=rating_kind,
             live_activity=live,
             limit=limit,
             offset=offset,

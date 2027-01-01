@@ -22,7 +22,7 @@ import {
 } from "./hooks/useDevices";
 import { useJobNotifications } from "./hooks/useJobNotifications";
 import { useJobSelection } from "./hooks/useJobSelection";
-import { useDebounced, usePages } from "./hooks/usePages";
+import { useDebounced, useLocalPages, usePages } from "./hooks/usePages";
 import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
   EMPTY_DRAFT,
@@ -123,15 +123,14 @@ export function App() {
     compare: (a, b) => ended!.compare(a, b),
   });
   const { rows: historyRows, loading: historyLoading } = historyPages;
-  const jobs = useMemo(
-    () =>
-      historyList(view)
-        ? historyRows.map(({ device, row }) => ({ ...row, _device: device }))
-        : listOpenJobs(devices, waitMap, view),
-    [devices, waitMap, view, historyRows],
+  const openJobs = useMemo(() => listOpenJobs(devices, waitMap, view), [devices, waitMap, view]);
+  const openPages = useLocalPages(openJobs, JSON.stringify(view));
+  const historyJobs = useMemo(
+    () => historyRows.map(({ device, row }) => ({ ...row, _device: device })),
+    [historyRows],
   );
   // Only a loaded page may choose which job to open.
-  historyRef.current = { view, jobs: ended && !historyLoading ? jobs : [] };
+  historyRef.current = { view, jobs: ended && !historyLoading ? historyJobs : [] };
   useEffect(() => {
     if (historyRows.length > 0 && !historyLoading) void jobState.maybeAutoSelect();
   }, [historyRows, historyLoading]);
@@ -468,14 +467,15 @@ export function App() {
         />
 
         <JobList
-          jobs={jobs}
+          jobs={ended ? historyJobs : openPages.rows}
           waitMap={waitMap}
           scope={view.scope}
           groupTab={view.groupTab}
           sortBy={view.sortBy}
           search={view.search}
           filteredDevice={filteredDevice}
-          historyPages={ended && historyPages}
+          isHistory={ended !== null}
+          pages={ended ? historyPages : openPages}
           selectedDeviceId={selection.deviceId}
           selectedJobId={selection.jobId}
           statsOpen={statsOpen && !bootError}
@@ -503,6 +503,7 @@ export function App() {
             errorBanner={selection.errorBanner}
             device={selectedDevice}
             job={selection.job}
+            related={selection.related}
             events={selection.events}
             eventsTruncated={selection.eventsTruncated}
             nodeFilter={selection.nodeFilter}

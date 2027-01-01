@@ -1,7 +1,8 @@
 import { locks } from "node:worker_threads";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { useDevices } from "../hooks/useDevices";
 import type { JobStatus, RunEvent } from "../types";
 import { makeJob, makeWaitJob, textWait, workflowDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
@@ -135,6 +136,26 @@ describe("App live updates", () => {
     await releaseSlowDetail({ ...b, ...waiting });
     expect(screen.getByRole("heading", { name: "Job B" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+  });
+
+  it("drops ended jobs and keeps the newest group counts when responses cross", async () => {
+    const jobs = [1, 2].map((n) => makeJob(`66666666-6666-4666-8666-66666666666${n}`, `Job ${n}`));
+    const { instances, fetched, hold } = mockDashboard({ jobs });
+    const { result } = renderHook(() => useDevices());
+    await waitFor(() => expect(result.current.devices[0]?.jobs).toHaveLength(2));
+    const finish = async (job: JobStatus) => {
+      const release = hold("GET /api/groups");
+      fetched.length = 0;
+      job.phase = "completed";
+      act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 1, job_id: job.job_id, type: "job_completed" })));
+      await waitFor(() => expect(fetched).toContain("GET /api/groups"));
+      return (ended_jobs: number) => release({ groups: [{ name: "repo", ended_jobs }] });
+    };
+    const releaseFirst = await finish(jobs[0]);
+    const releaseSecond = await finish(jobs[1]);
+    await releaseSecond(2);
+    await releaseFirst(1);
+    expect(result.current.devices[0]).toMatchObject({ jobs: [], groups: [{ name: "repo", ended_jobs: 2 }] });
   });
 
   it("reconciles delayed mutations, retries failed job/workflow/event syncs, and isolates errors and unlisted jobs", async () => {

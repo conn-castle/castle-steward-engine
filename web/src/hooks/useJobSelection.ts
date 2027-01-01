@@ -4,12 +4,13 @@ import {
   controlJob,
   fetchAllJobEvents,
   fetchJobDetail,
+  fetchRelatedJobs,
   mergeEvents,
   openJobDiff,
   replyToWait,
 } from "../api";
 import { errorText, getReplyableWaits, jobHash, TERMINAL } from "../format";
-import type { JobStatus, ReplyRequest } from "../types";
+import type { JobStatus, JobSummary, ReplyRequest } from "../types";
 import {
   type DeviceInfo,
   type JobWithDevice,
@@ -26,6 +27,8 @@ export interface SelectionState {
   deviceId: string | null;
   jobId: string | null;
   job: JobStatus | null;
+  /** The job's parent and children. */
+  related: JobSummary[];
   events: RunEvent[];
   eventsTruncated: boolean;
   selectedWaitId: string | null;
@@ -39,6 +42,7 @@ const INITIAL_SELECTION: SelectionState = {
   deviceId: null,
   jobId: null,
   job: null,
+  related: [],
   events: [],
   eventsTruncated: false,
   selectedWaitId: null,
@@ -140,19 +144,31 @@ export function useJobSelection({
     asyncRef.current.unlistedInFlight = null;
   };
 
+  const loadRelated = async (dev: DeviceInfo, jobId: string) => {
+    const fetched = await fetchRelatedJobs(dev.baseUrl, jobId);
+    if (asyncRef.current.disposed || !isSelected(dev.id, jobId)) return;
+    const related = new Map(fetched.map((j) => [j.job_id, j]));
+    // A live update can beat this response. Ended jobs never reopen, and new children can be missing.
+    for (const job of selectionRef.current.related) {
+      const row = related.get(job.job_id);
+      if (!row || TERMINAL.has(job.phase) || job.updated_at > row.updated_at) related.set(job.job_id, job);
+    }
+    patch({ related: [...related.values()] });
+  };
+
   const refreshSelectedJob = async (reloadEvents = false) => {
     const { jobId } = selectionRef.current;
     const dev = selectedDevice();
     const loadId = ++asyncRef.current.detailLoadSeq;
     if (!dev || !jobId) {
-      patch({ job: null, events: [], eventsTruncated: false });
+      patch({ job: null, related: [], events: [], eventsTruncated: false });
       return;
     }
     try {
       const [, evRes] = await Promise.all([
         devices.refreshJob(dev.id, jobId),
         reloadEvents ? fetchAllJobEvents(dev.baseUrl, jobId) : null,
-        reloadEvents ? devices.loadRelatedJobs(dev.id, jobId) : null,
+        loadRelated(dev, jobId),
       ]);
       if (evRes && !asyncRef.current.disposed && isSelected(dev.id, jobId)) {
         patch({
@@ -205,8 +221,8 @@ export function useJobSelection({
 
   const resolveUnlistedJob = async (
     hash: { deviceId: string | null; jobId: string },
-    // While devices are still loading, a later call can still find the job on one of them.
-    { reportMissing = true } = {},
+    /** Checked once the lookup is done. If false, a device that is still loading will retry it. */
+    shouldReport: () => boolean = () => true,
   ): Promise<boolean> => {
     const lookupKey = `${hash.deviceId || ""}:${hash.jobId}`;
     if (asyncRef.current.unlistedInFlight?.key === lookupKey) return false;
@@ -246,8 +262,8 @@ export function useJobSelection({
       await selectJob(hit.id, hash.jobId, { historyMode: "none" });
       return true;
     }
-    if (!reportMissing) return false;
     const results = await Promise.all(lookups);
+    if (!shouldReport()) return false;
     const failed = results.filter((r) => r.status !== 404).map((r) => r.dev.name);
     showNotFound(
       results.some((r) => r.status === 404)
@@ -290,7 +306,7 @@ export function useJobSelection({
       }
       return resolveUnlistedJob(
         { deviceId: hash.deviceId, jobId: hash.jobId },
-        { reportMissing: currentDevices.every((d) => d.loaded) },
+        () => devices.getDevices().every((d) => d.loaded),
       );
     }
 
@@ -377,8 +393,13 @@ export function useJobSelection({
       patch({ events: [...events, ev].sort((a, b) => a.seq - b.seq) });
     },
     onJob: (deviceId, job) => {
-      if (!isSelected(deviceId, job.job_id)) return;
       const prev = selectionRef.current;
+      if (prev.deviceId !== deviceId) return;
+      if (job.parent_job_id === prev.jobId || job.job_id === prev.job?.parent_job_id) {
+        patch({ related: [...prev.related.filter((j) => j.job_id !== job.job_id), job] });
+        return;
+      }
+      if (prev.jobId !== job.job_id) return;
       const waits = getReplyableWaits(job);
       const selectedWaitId = waits.some((w) => w.wait_id === prev.selectedWaitId)
         ? prev.selectedWaitId

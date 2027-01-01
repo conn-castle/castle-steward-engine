@@ -16,14 +16,14 @@ def upgrade() -> None:
         sa.Column("planned_wait_count", sa.Integer(), nullable=False),
         sa.Column("escalation_wait_count", sa.Integer(), nullable=False),
     )
-    op.create_index("ix_jobs_created_at", "jobs", ["created_at", "job_id"])
+    op.create_index("ix_jobs_created_at", "jobs", ["created_at", "job_id", "ended_at"])
     op.create_index(
         "ix_jobs_open", "jobs", ["created_at", "job_id"], sqlite_where=sa.text("ended_at IS NULL")
     )
     op.create_index(
         "ix_jobs_ended",
         "jobs",
-        ["updated_at", "job_id"],
+        ["updated_at", "job_id", "ended_at"],
         sqlite_where=sa.text("ended_at IS NOT NULL"),
     )
     op.create_index(

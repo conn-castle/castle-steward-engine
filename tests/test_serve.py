@@ -353,7 +353,8 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
 
         assert len(_stats(limit="1")) == 1 and _stats(limit="1", offset="1") == []
         assert len(_stats(search="ALPHA", sort="cost", descending="false")) == 1
-        assert client.get("/api/stats?search=alpha&offset=1").json() == {"stats": [], "total": 1}
+        page = client.get("/api/stats?search=alpha&offset=1").json()
+        assert (page["stats"], page["total"]) == ([], 1)
         assert client.get("/api/stats/summary?search=beta").json()["phases"] == []
         assert client.get("/api/stats?limit=501").status_code == 422
         summary = client.get("/api/stats/summary?group=grp").json()
@@ -380,6 +381,19 @@ def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
         for query in ("sort=bogus", "sort=engine_time", "search=" + "x" * 201):
             assert client.get(f"/api/jobs?{query}").status_code == 422
         assert client.get("/api/groups").json() == {"groups": [{"name": "grp", "ended_jobs": 1}]}
+
+        # A snapshot keeps later pages steady while more jobs end or start.
+        as_of = {
+            path: client.get(path, params=params).json()["as_of"]
+            for path, params in (("/api/jobs", {"ended": "true"}), ("/api/stats", {}))
+        }
+        sup.engine.abandon(UUID(open_id))
+        sup.engine.start("demo", {"name": "later"})
+        ended_page = {"ended": "true", "ended_before": as_of["/api/jobs"]}
+        assert client.get("/api/jobs", params=ended_page).json()["total"] == 1
+        assert client.get("/api/jobs?ended=true").json()["total"] == 2
+        stats_page = {"until": as_of["/api/stats"]}
+        assert client.get("/api/stats", params=stats_page).json()["total"] == 2
 
 
 @pytest.mark.usefixtures("isolate_git_env")

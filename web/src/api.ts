@@ -94,6 +94,8 @@ export const PAGE_SIZE = 50;
 export interface PageRequest {
   offset: number;
   limit: number;
+  /** The `asOf` of this device's first page, so newer jobs do not shift later pages. */
+  asOf: string | null;
   signal: AbortSignal;
 }
 
@@ -101,6 +103,7 @@ export interface ServerPage<T> {
   rows: T[];
   /** Every matching row on the server. */
   total: number;
+  asOf: string;
 }
 
 /** The most rows the API returns at once. */
@@ -120,29 +123,36 @@ async function fetchJobs(
   return api<JobsResponse>("GET", withQuery("/api/jobs", params), undefined, baseUrl, signal);
 }
 
-export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
-  const byId = new Map<string, JobSummary>();
-  for (let offset = 0; ; offset += MAX_PAGE_SIZE) {
-    const { jobs } = await fetchJobs(baseUrl, { ended: false, limit: MAX_PAGE_SIZE, offset });
-    for (const job of jobs) byId.set(job.job_id, job);
-    if (jobs.length < MAX_PAGE_SIZE) return [...byId.values()];
-  }
+/** Every matching job. The first page gives the total, so the rest load together. */
+async function fetchAllJobs(
+  baseUrl: string,
+  params: Parameters<typeof withQuery>[1],
+): Promise<JobSummary[]> {
+  const load = (offset: number) => fetchJobs(baseUrl, { ...params, limit: MAX_PAGE_SIZE, offset });
+  const first = await load(0);
+  const offsets: number[] = [];
+  for (let n = MAX_PAGE_SIZE; n < (first.total ?? 0); n += MAX_PAGE_SIZE) offsets.push(n);
+  const pages = [first, ...(await Promise.all(offsets.map(load)))];
+  // A job created meanwhile can shift a row onto the next page too.
+  return [...new Map(pages.flatMap((p) => p.jobs).map((job) => [job.job_id, job])).values()];
 }
+
+export const fetchOpenJobs = (baseUrl: string) => fetchAllJobs(baseUrl, { ended: false });
 
 export async function fetchEndedJobs(
   baseUrl: string,
   query: HistoryQuery,
-  { signal, ...page }: PageRequest,
+  { signal, asOf, ...page }: PageRequest,
 ): Promise<ServerPage<JobSummary>> {
   // A sleeping peer can look live while never answering. Do not let it hold up the others.
   const limited = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-  const res = await fetchJobs(baseUrl, { ended: true, ...query, ...page }, limited);
-  return { rows: res.jobs, total: res.total ?? res.jobs.length };
+  const res = await fetchJobs(baseUrl, { ended: true, ended_before: asOf, ...query, ...page }, limited);
+  return { rows: res.jobs, total: res.total ?? 0, asOf: res.as_of };
 }
 
 /** The job's parent and children. */
 export async function fetchRelatedJobs(baseUrl: string, jobId: string): Promise<JobSummary[]> {
-  return (await fetchJobs(baseUrl, { related_to: jobId, limit: MAX_PAGE_SIZE })).jobs;
+  return fetchAllJobs(baseUrl, { related_to: jobId });
 }
 
 export async function fetchGroups(baseUrl: string): Promise<GroupSummary[]> {
@@ -286,6 +296,9 @@ export function openWaitReview(
   );
 }
 
+/** The evaluation kind that Statistics shows and sorts by. */
+export const RETROSPECTIVE = "pr_retrospective";
+
 export type StatsScope = { group: string | null; since: string | null; search: string | null };
 
 export function fetchStatsSummary(
@@ -299,9 +312,14 @@ export function fetchStatsSummary(
 export async function fetchStats(
   baseUrl: string,
   query: StatsScope & StatsOrder,
-  { signal, ...page }: PageRequest,
+  { signal, asOf, ...page }: PageRequest,
 ): Promise<ServerPage<JobStats>> {
-  const path = withQuery("/api/stats", { ...query, ...page });
+  const path = withQuery("/api/stats", {
+    ...query,
+    rating_kind: query.sort === "rating" ? RETROSPECTIVE : null,
+    until: asOf,
+    ...page,
+  });
   const res = await api<StatsResponse>("GET", path, undefined, baseUrl, signal);
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
   const rows = res.stats.map((job) => {
@@ -311,7 +329,7 @@ export async function fetchStats(
     }
     return job;
   });
-  return { rows, total: res.total };
+  return { rows, total: res.total, asOf: res.as_of };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>

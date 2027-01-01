@@ -355,12 +355,14 @@ export function PagedList({
   children,
 }: {
   className: string;
-  pages: Omit<Pages<unknown>, "scope">;
+  pages: Pages<unknown>;
   children: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const { id, page, rows, total, loading, errors, goTo } = pages;
+  const { id, page, rows, total, hasMore, loading, errors, goTo } = pages;
   const before = page * PAGE_SIZE;
+  // A failed request leaves rows out, so only a complete page knows its position.
+  const complete = rows.length > 0 && (page === 0 || errors.length === 0);
   useEffect(() => {
     scrollRef.current!.scrollTop = 0;
   }, [id]);
@@ -374,18 +376,20 @@ export function PagedList({
       <div ref={scrollRef} className={className} aria-busy={loading}>
         {children}
       </div>
-      {rows.length > 0 && (
+      {(rows.length > 0 || page > 0) && (
         <nav className="pager" aria-label="Pages">
           <span>
-            {(before + 1).toLocaleString()}–{(before + rows.length).toLocaleString()} of {total.toLocaleString()}
+            {complete
+              ? `${(before + 1).toLocaleString()}–${(before + rows.length).toLocaleString()} of ${total.toLocaleString()}`
+              : `Page ${(page + 1).toLocaleString()}`}
           </span>
-          {total > PAGE_SIZE && (
+          {(page > 0 || hasMore) && (
             <span className="pager-buttons">
               {(
                 [
                   ["First", 0, page > 0],
                   ["Previous", page - 1, page > 0],
-                  ["Next", page + 1, before + rows.length < total],
+                  ["Next", page + 1, hasMore],
                 ] as const
               ).map(([label, target, enabled]) => (
                 <button
