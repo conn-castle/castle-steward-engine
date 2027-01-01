@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
-from pydantic import Field, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 from castle_steward_engine.sdk.events import (
     AgentWaitOpenedEvent,
@@ -18,9 +18,11 @@ from castle_steward_engine.sdk.events import (
     WaitOpenedEvent,
     WaitWithdrawnEvent,
 )
-from castle_steward_engine.status import EvaluationStats, JobSummary, Phase
+from castle_steward_engine.status import EvaluationStats, JobActivity, JobSummary, Phase
 
-ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
+# Nothing accrues after these, so activity derived from a job that has one is final.
+FINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset({"job_completed", "job_abandoned"})
+ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = FINAL_EVENT_TYPES | frozenset(
     {
         "job_started",
         "job_queued",
@@ -28,8 +30,6 @@ ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
         "job_paused",
         "job_resumed",
         "job_failed",
-        "job_completed",
-        "job_abandoned",
         "wait_opened",
         "agent_wait_opened",
         "wait_withdrawn",
@@ -38,15 +38,47 @@ ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
 )
 
 
-class JobStats(JobSummary):
+class JobStats(JobSummary, JobActivity):
     """One job's row in the statistics dashboard."""
 
     evaluations: list[EvaluationStats]
-    engine_seconds: float = Field(ge=0.0)
-    human_wait_seconds: float = Field(ge=0.0)
-    planned_wait_count: int = Field(ge=0)
-    escalation_wait_count: int = Field(ge=0)
     workflow_stats: dict[str, JsonValue] | None = None
+
+
+class PhaseStats(BaseModel):
+    """Jobs in one phase.
+
+    `flags` counts the jobs with each true `workflow_stats` field. It is empty for completed jobs,
+    because reading every stored summary is slow.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    phase: Phase
+    jobs: int
+    flags: dict[str, int]
+
+
+class EvaluationAverage(BaseModel):
+    """Mean score for one evaluation kind, weighting each rated job equally."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: str
+    average: float
+    jobs: int
+
+
+class StatsSummary(BaseModel):
+    """Totals across every job in a statistics scope."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cost_usd: float | None
+    engine_seconds: float
+    human_wait_seconds: float
+    phases: list[PhaseStats]
+    evaluations: list[EvaluationAverage]
 
 
 @dataclass
@@ -92,15 +124,8 @@ class _ActivityClock:
                 self.open_waits.discard(ev.wait_id)
 
 
-def derive_job_stats(
-    job: JobSummary,
-    events: Iterable[RunEvent],
-    *,
-    now: datetime,
-    evaluations: list[EvaluationStats] | None = None,
-    workflow_stats: dict[str, JsonValue] | None = None,
-) -> JobStats:
-    """Derive a job's dashboard statistics from its summary, activity events, and workflow stats.
+def derive_job_activity(events: Iterable[RunEvent], *, phase: Phase, now: datetime) -> JobActivity:
+    """Derive a job's activity totals from its activity events and current phase.
 
     Engine time runs from `job_started` until the run closes (`job_waiting`, `job_queued`,
     `job_paused`, `job_failed`, `job_completed`, or `job_abandoned`) and pauses while any human
@@ -111,8 +136,8 @@ def derive_job_stats(
     for ev in events:
         clock.apply(ev)
 
-    clock.in_run = clock.in_run and job.phase in (Phase.RUNNING, Phase.PAUSING)
-    clock.suspended = clock.suspended or job.phase in (
+    clock.in_run = clock.in_run and phase in (Phase.RUNNING, Phase.PAUSING)
+    clock.suspended = clock.suspended or phase in (
         Phase.PAUSED,
         Phase.FAILED,
         Phase.COMPLETED,
@@ -121,12 +146,9 @@ def derive_job_stats(
     clock.accrue(now)
 
     escalations = sum(clock.wait_is_escalation.values())
-    return JobStats(
-        **dict(job),
-        evaluations=evaluations or [],
+    return JobActivity(
         engine_seconds=clock.engine_seconds,
         human_wait_seconds=clock.human_wait_seconds,
         planned_wait_count=len(clock.wait_is_escalation) - escalations,
         escalation_wait_count=escalations,
-        workflow_stats=workflow_stats,
     )

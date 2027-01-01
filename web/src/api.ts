@@ -1,4 +1,4 @@
-import type { RunEvent } from "./view-types";
+import type { HistoryQuery, RunEvent } from "./view-types";
 import { SSE_TYPES } from "./format";
 import type {
   AddDeviceRequest,
@@ -8,6 +8,8 @@ import type {
   DiscoveredPeer,
   ErrorResponse,
   EvaluationStats,
+  GroupsResponse,
+  GroupSummary,
   HealthResponse,
   JobEventsResponse,
   JobStats,
@@ -19,6 +21,7 @@ import type {
   OpenWait,
   ReplyRequest,
   StatsResponse,
+  StatsSummary,
   WaitsResponse,
   WorkflowDescription,
   WorkflowsResponse,
@@ -85,24 +88,47 @@ export async function copyToClipboard(text: string): Promise<void> {
   if (!ok) throw new Error("Clipboard copy failed");
 }
 
-export async function fetchAllJobs(
-  baseUrl: string,
-): Promise<{ jobs: JobSummary[]; truncated: boolean }> {
+/** Rows in one page of history or statistics. */
+export const PAGE_SIZE = 100;
+/** The most rows the API returns at once. */
+export const MAX_PAGE_SIZE = 500;
+
+function withQuery(path: string, params: Record<string, string | number | boolean | null>): string {
+  const set = Object.entries(params).filter(([, value]) => value !== null);
+  const query = new URLSearchParams(set.map(([key, value]) => [key, String(value)])).toString();
+  return query ? `${path}?${query}` : path;
+}
+
+async function fetchJobs(baseUrl: string, params: Parameters<typeof withQuery>[1]) {
+  const path = withQuery("/api/jobs", params);
+  return (await api<JobsResponse>("GET", path, undefined, baseUrl)).jobs;
+}
+
+export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
   const byId = new Map<string, JobSummary>();
-  let truncated = false;
-  for (let page = 0; page < 20; page++) {
-    const res = await api<JobsResponse>(
-      "GET",
-      `/api/jobs?limit=500&offset=${page * 500}`,
-      undefined,
-      baseUrl,
-    );
-    const batch = res.jobs;
-    for (const job of batch) byId.set(job.job_id, job);
-    if (batch.length < 500) return { jobs: [...byId.values()], truncated: false };
-    truncated = true;
+  for (let offset = 0; ; offset += MAX_PAGE_SIZE) {
+    const jobs = await fetchJobs(baseUrl, { ended: false, limit: MAX_PAGE_SIZE, offset });
+    for (const job of jobs) byId.set(job.job_id, job);
+    if (jobs.length < MAX_PAGE_SIZE) return [...byId.values()];
   }
-  return { jobs: [...byId.values()], truncated };
+}
+
+export function fetchEndedJobs(
+  baseUrl: string,
+  { group, sort }: HistoryQuery,
+  limit: number,
+  offset: number,
+): Promise<JobSummary[]> {
+  return fetchJobs(baseUrl, { ended: true, group, sort, limit, offset });
+}
+
+/** The job's parent and children. */
+export function fetchRelatedJobs(baseUrl: string, jobId: string): Promise<JobSummary[]> {
+  return fetchJobs(baseUrl, { related_to: jobId, limit: MAX_PAGE_SIZE });
+}
+
+export async function fetchGroups(baseUrl: string): Promise<GroupSummary[]> {
+  return (await api<GroupsResponse>("GET", "/api/groups", undefined, baseUrl)).groups;
 }
 
 export async function fetchDeviceHealth(baseUrl: string): Promise<HealthResponse | null> {
@@ -242,31 +268,31 @@ export function openWaitReview(
   );
 }
 
+export type StatsScope = { group: string | null; since: string | null };
+
+export function fetchStatsSummary(
+  baseUrl: string,
+  scope: StatsScope,
+  signal: AbortSignal,
+): Promise<StatsSummary> {
+  return api("GET", withQuery("/api/stats/summary", scope), undefined, baseUrl, signal);
+}
+
 export async function fetchStats(
   baseUrl: string,
-  filters: { group: string | null; since: string | null },
-  signal?: AbortSignal,
+  scope: StatsScope,
+  offset: number,
+  signal: AbortSignal,
 ): Promise<JobStats[]> {
-  const params = new URLSearchParams();
-  if (filters.group) params.set("group", filters.group);
-  if (filters.since) params.set("since", filters.since);
-  const query = params.toString();
-  const res = await api<StatsResponse>(
-    "GET",
-    `/api/stats${query ? `?${query}` : ""}`,
-    undefined,
-    baseUrl,
-    signal,
-  );
+  const path = withQuery("/api/stats", { ...scope, limit: PAGE_SIZE, offset });
+  const res = await api<StatsResponse>("GET", path, undefined, baseUrl, signal);
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
   return res.stats.map((job) => {
     if (!isObj(job)) throw new Error("Malformed /api/stats row");
-    // Older peers omit evaluations. Explicit null or invalid ratings are peer errors.
-    const { evaluations = [] } = job;
-    if (!Array.isArray(evaluations) || !evaluations.every(isEvaluation)) {
+    if (!Array.isArray(job.evaluations) || !job.evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
-    return { ...job, evaluations };
+    return job;
   });
 }
 

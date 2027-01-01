@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
-import type { DeviceInfo, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
-import { PhasePill, StatsIcon, WaitPill, WarnIcon } from "./Shared";
+import type { DeviceInfo, GroupTab, HistoryPage, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
+import { LoadMore, PhasePill, StatsIcon, WaitPill, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   attention: "Needs Attention",
@@ -16,7 +16,7 @@ export function JobList({
   groupTab,
   sortBy,
   filteredDevice,
-  anyTruncated,
+  historyPages,
   selectedDeviceId,
   selectedJobId,
   statsOpen,
@@ -24,6 +24,7 @@ export function JobList({
   onSelectGroupTab,
   onSelectSort,
   onSelectJob,
+  onLoadMore,
 }: {
   jobs: JobWithDevice[];
   waitMap: OldestWaitMap;
@@ -31,7 +32,8 @@ export function JobList({
   groupTab: GroupTab;
   sortBy: SortBy;
   filteredDevice: DeviceInfo | null;
-  anyTruncated: boolean;
+  /** Loaded extent per device when this view shows history. */
+  historyPages: HistoryPage[];
   selectedDeviceId: string | null;
   selectedJobId: string | null;
   statsOpen: boolean;
@@ -39,6 +41,7 @@ export function JobList({
   onSelectGroupTab: (tab: GroupTab) => void;
   onSelectSort: (sort: SortBy) => void;
   onSelectJob: (deviceId: string, jobId: string) => void;
+  onLoadMore: () => void;
 }) {
   const [sortOpen, setSortOpen] = useState(false);
   const selectRef = useRef<HTMLDivElement>(null);
@@ -61,6 +64,8 @@ export function JobList({
     };
   }, [sortOpen]);
 
+  const loading = historyPages.some((page) => page.loading);
+  const errors = historyPages.flatMap((page) => page.error ?? []);
   const isGroup = scope.startsWith("group:");
   const baseHeading = SCOPE_HEADINGS[scope] || scope.slice(6);
   const heading = filteredDevice ? `${baseHeading} · ${filteredDevice.name}` : baseHeading;
@@ -138,7 +143,7 @@ export function JobList({
       </div>
       <div className="list-scroll">
         {jobs.length === 0 ? (
-          <div className="empty-list">No jobs in this view.</div>
+          !loading && errors.length === 0 && <div className="empty-list">No jobs in this view.</div>
         ) : (
           jobs.map((job) => {
             const key = `${job._device.id}:${job.job_id}`;
@@ -185,7 +190,12 @@ export function JobList({
             );
           })
         )}
-        {anyTruncated && <div className="empty-list">Some device job lists were truncated.</div>}
+        <LoadMore
+          loading={loading}
+          errors={errors}
+          hasMore={historyPages.some((page) => page.oldest !== -Infinity)}
+          onLoadMore={onLoadMore}
+        />
       </div>
     </section>
   );

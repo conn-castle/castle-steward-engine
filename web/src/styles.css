@@ -194,6 +194,7 @@ section.list-pane { background: var(--list); border-right: 1px solid var(--pane-
 
 .list-scroll { overflow-y: auto; flex: 1; }
 .empty-list, .empty-detail { padding: 28px 16px; color: var(--text-3); font-size: 13px; }
+.load-more { padding: 12px 14px; text-align: center; }
 .row-item { cursor: pointer; width: 100%; border: none; text-align: left; text-decoration: none; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 5px; border-left: var(--selected-border-w) solid transparent; background: var(--canvas); color: var(--text); }
 .row-item:hover { background: var(--hover); }
 .row-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

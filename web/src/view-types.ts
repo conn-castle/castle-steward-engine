@@ -1,4 +1,4 @@
-import type { ChoiceOption, JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
+import type { ChoiceOption, GroupSummary, JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
 
 // Replayed turns can predate the turn index. An absent index does not establish a new round.
 type StoredEvent<T> = T extends { turn_index: number }
@@ -18,6 +18,21 @@ export type DeviceStatus = "connecting" | "live" | "reconnecting" | "offline";
 
 export type OldestWaitMap = Map<string, { timestamp: number; badge: WaitBadge | null }>;
 
+/** One server-paged list of ended jobs. */
+export interface HistoryQuery {
+  group: string | null;
+  sort: "created" | "updated";
+}
+
+export interface HistoryPage {
+  /** Jobs loaded so far, which is the offset of the next page. */
+  loaded: number;
+  /** Sort time of the oldest loaded job: Infinity before the first page, -Infinity after the last. */
+  oldest: number;
+  loading: boolean;
+  error: string | null;
+}
+
 export interface DeviceInfo {
   id: string;
   isLocal: boolean;
@@ -25,10 +40,13 @@ export interface DeviceInfo {
   baseUrl: string;
   status: DeviceStatus;
   loaded: boolean;
+  /** Every open job, and only the ended jobs loaded so far. */
   jobs: JobSummary[];
+  groups: GroupSummary[];
+  /** Loaded extent of each history list, by `historyKey`. */
+  history: Record<string, HistoryPage>;
   openWaits: OpenWait[];
   workflowMap: Map<string, WorkflowDescription>;
-  jobsTruncated: boolean;
   drainingFor: string | null;
 }
 

@@ -14,6 +14,7 @@ function worstDot(dot: NavDot, phase: Phase): NavDot {
 
 export function Rail({
   devices,
+  activeDevices,
   pool,
   scope,
   deviceFilter,
@@ -25,6 +26,8 @@ export function Rail({
   onToggleDeviceFilter,
 }: {
   devices: DeviceInfo[];
+  /** The devices that `pool` covers. */
+  activeDevices: DeviceInfo[];
   pool: JobWithDevice[];
   scope: string;
   deviceFilter: string | null;
@@ -37,7 +40,12 @@ export function Rail({
 }) {
   const attentionCount = pool.filter((j) => NEEDS_ATTENTION.has(j.phase)).length;
   const activeCount = pool.filter((j) => !TERMINAL.has(j.phase)).length;
-  const groups = new Map<string, { active: number; dot: NavDot }>();
+  // `pool` has only the ended jobs loaded so far, so count those on the server.
+  const serverGroups = activeDevices.flatMap((d) => d.groups);
+  const endedCount = serverGroups.reduce((sum, g) => sum + g.ended_jobs, 0);
+  const groups = new Map<string, { active: number; dot: NavDot }>(
+    serverGroups.map((g) => [g.name, { active: 0, dot: null }]),
+  );
   for (const job of pool) {
     const g = groups.get(job.group) || { active: 0, dot: null };
     if (!TERMINAL.has(job.phase)) g.active += 1;
@@ -84,7 +92,7 @@ export function Rail({
           pool.reduce<NavDot>((dot, j) => worstDot(dot, j.phase), null),
         )}
         {renderNavBtn("active", "All Active Jobs", activeCount)}
-        {renderNavBtn("history", "History", pool.length - activeCount)}
+        {renderNavBtn("history", "History", endedCount)}
       </div>
       <div>
         <div className="rail-section-title">Devices</div>

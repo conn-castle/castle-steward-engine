@@ -14,12 +14,11 @@ import {
   type DeviceInfo,
   type RunEvent,
   EMPTY_DRAFT,
-  type GroupTab,
   type NotFoundState,
   type ViewFilterState,
   type WaitDraft,
 } from "../view-types";
-import { buildOldestWaitMap, buildVisiblePool, filterAndSortJobs, type useDevices } from "./useDevices";
+import { buildOldestWaitMap, filterAndSortJobs, getActiveDevices, isInView, type useDevices } from "./useDevices";
 import type { useResponsiveShell } from "./useResponsiveShell";
 
 export interface SelectionState {
@@ -149,6 +148,7 @@ export function useJobSelection({
       const [, evRes] = await Promise.all([
         devices.refreshJob(dev.id, jobId),
         reloadEvents ? fetchAllJobEvents(dev.baseUrl, jobId) : null,
+        reloadEvents ? devices.loadRelatedJobs(dev.id, jobId) : null,
       ]);
       if (evRes && !asyncRef.current.disposed && isSelected(dev.id, jobId)) {
         patch({
@@ -199,10 +199,11 @@ export function useJobSelection({
     showMobileDetail();
   };
 
-  const resolveUnlistedJob = async (hash: {
-    deviceId: string | null;
-    jobId: string;
-  }): Promise<boolean> => {
+  const resolveUnlistedJob = async (
+    hash: { deviceId: string | null; jobId: string },
+    // While devices are still loading, a later call can still find the job on one of them.
+    { reportMissing = true } = {},
+  ): Promise<boolean> => {
     const lookupKey = `${hash.deviceId || ""}:${hash.jobId}`;
     if (asyncRef.current.unlistedInFlight?.key === lookupKey) return false;
     cancelUnlistedLookup();
@@ -214,28 +215,35 @@ export function useJobSelection({
     const candidates = preferred
       ? [preferred, ...allDevices.filter((d) => d.id !== preferred.id)]
       : allDevices;
-    const results = await Promise.all(
-      candidates.map(async (dev) => {
-        const timeoutId = window.setTimeout(() => controller.abort(), 5000);
-        try {
-          await fetchJobDetail(dev.baseUrl, hash.jobId, controller.signal);
-          return { dev, found: true as const, status: 200 };
-        } catch (err) {
-          return { dev, found: false as const, status: (err as ApiError).status ?? 0 };
-        } finally {
-          window.clearTimeout(timeoutId);
-        }
+    const lookups = candidates.map(async (dev) => {
+      const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        await fetchJobDetail(dev.baseUrl, hash.jobId, controller.signal);
+        return { dev, status: 200 };
+      } catch (err) {
+        return { dev, status: (err as ApiError).status ?? 0 };
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    });
+    // Ended jobs are usually unlisted, so do not make one wait for a slow device that lacks it.
+    const hit = await Promise.any(
+      lookups.map(async (lookup) => {
+        const result = await lookup;
+        if (result.status !== 200) throw new Error("Not found");
+        return result.dev;
       }),
-    );
+    ).catch(() => null);
     if (asyncRef.current.unlistedInFlight?.controller === controller) {
       asyncRef.current.unlistedInFlight = null;
     }
     if (asyncRef.current.disposed || asyncRef.current.unlistedSeq !== seq) return false;
-    const hit = results.find((r) => r.found);
     if (hit) {
-      await selectJob(hit.dev.id, hash.jobId, { historyMode: "none" });
+      await selectJob(hit.id, hash.jobId, { historyMode: "none" });
       return true;
     }
+    if (!reportMissing) return false;
+    const results = await Promise.all(lookups);
     const failed = results.filter((r) => r.status !== 404).map((r) => r.dev.name);
     showNotFound(
       results.some((r) => r.status === 404)
@@ -276,29 +284,30 @@ export function useJobSelection({
         await selectJob(match.id, hash.jobId, { historyMode: "none" });
         return true;
       }
-      if (currentDevices.some((d) => !d.loaded)) return false;
-      return resolveUnlistedJob({ deviceId: hash.deviceId, jobId: hash.jobId });
+      return resolveUnlistedJob(
+        { deviceId: hash.deviceId, jobId: hash.jobId },
+        { reportMissing: currentDevices.every((d) => d.loaded) },
+      );
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
-    const view = viewRef.current;
-    const pool = buildVisiblePool(currentDevices, view.deviceFilter);
-    const waitMap = buildOldestWaitMap(currentDevices, view.deviceFilter);
-    let currentScope = view.scope;
-    let visible = filterAndSortJobs(pool, waitMap, currentScope, view.groupTab, view.sortBy);
+    const { deviceFilter } = viewRef.current;
+    const waitMap = buildOldestWaitMap(currentDevices, deviceFilter);
+    let visible = filterAndSortJobs(currentDevices, waitMap, viewRef.current);
     if (allLoaded && !asyncRef.current.bootFallbackDone) {
       asyncRef.current.bootFallbackDone = true;
-      if (visible.length === 0 && currentScope === "attention" && pool.length > 0) {
-        currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
-        onFallbackScope(currentScope);
-        visible = filterAndSortJobs(pool, waitMap, currentScope, view.groupTab, view.sortBy);
+      if (visible.length === 0 && viewRef.current.scope === "attention") {
+        const active = getActiveDevices(currentDevices, deviceFilter);
+        if (active.some((d) => d.jobs.some((j) => !TERMINAL.has(j.phase)))) onFallbackScope("active");
+        else if (active.some((d) => d.groups.some((g) => g.ended_jobs > 0))) onFallbackScope("history");
+        visible = filterAndSortJobs(currentDevices, waitMap, viewRef.current);
       }
     }
     // While devices are still loading, only a job awaiting a reply may claim the detail pane early,
     // so a fast device's failure cannot preempt a slower device's open wait.
     const target = allLoaded
       ? visible[0]
-      : currentScope === "attention"
+      : viewRef.current.scope === "attention"
         ? visible.find((j) => j.phase === "waiting")
         : undefined;
     if (target) {
@@ -319,19 +328,13 @@ export function useJobSelection({
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   };
 
-  const reconcileSelectionForView = (
-    nextScope: string,
-    nextGroupTab: GroupTab,
-    nextDeviceFilter: string | null,
-  ) => {
+  const reconcileSelectionForView = (next: ViewFilterState) => {
+    const { job, deviceId } = selectionRef.current;
+    // The selected job can belong in history that is not loaded yet.
+    if (job && (!next.deviceFilter || next.deviceFilter === deviceId) && isInView(job, next)) return;
     const currentDevices = devices.getDevices();
-    const nextVisible = filterAndSortJobs(
-      buildVisiblePool(currentDevices, nextDeviceFilter),
-      buildOldestWaitMap(currentDevices, nextDeviceFilter),
-      nextScope,
-      nextGroupTab,
-      viewRef.current.sortBy,
-    );
+    const waitMap = buildOldestWaitMap(currentDevices, next.deviceFilter);
+    const nextVisible = filterAndSortJobs(currentDevices, waitMap, next);
     if (nextVisible.some((j) => isSelected(j._device.id, j.job_id))) return;
     clearSelection();
     if (nextVisible.length > 0 && window.innerWidth > 860) {

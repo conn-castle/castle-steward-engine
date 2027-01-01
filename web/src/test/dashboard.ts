@@ -1,5 +1,6 @@
 import { act } from "@testing-library/react";
 import { vi } from "vitest";
+import { TERMINAL } from "../format";
 import type { DeviceSummary, JobStatus } from "../types";
 
 export function jsonResponse(body: unknown, status = 200) {
@@ -46,7 +47,8 @@ function installMockEventSource(opts: DashboardOptions) {
 
 interface DashboardOptions {
   devices?: Pick<DeviceSummary, "device_id" | "name" | "url">[];
-  jobs?: Pick<JobStatus, "job_id" | "pending_waits">[];
+  /** Served newest first, as listed. */
+  jobs?: Pick<JobStatus, "job_id" | "pending_waits" | "phase" | "group" | "parent_job_id">[];
   offlineOrigin?: string;
   omitReconnectReady?: boolean;
   respond?: (url: string, method: string) => Response | Promise<Response> | undefined;
@@ -84,7 +86,23 @@ export function mockDashboard(options: DashboardOptions = {}) {
 
     // Peers have empty lists unless the test supplies their responses.
     const jobs = url.startsWith("/") ? options.jobs ?? [] : [];
-    if (url.includes("/api/jobs?")) return jsonResponse({ jobs });
+    if (parsed.pathname === "/api/jobs") {
+      const query = Object.fromEntries(parsed.searchParams);
+      const parentId = jobs.find((j) => j.job_id === query.related_to)?.parent_job_id;
+      const matching = jobs.filter((j) =>
+        (!query.ended || TERMINAL.has(j.phase) === (query.ended === "true")) &&
+        (!query.group || j.group === query.group) &&
+        (!query.related_to || j.parent_job_id === query.related_to || j.job_id === parentId));
+      const offset = Number(query.offset ?? 0);
+      return jsonResponse({ jobs: matching.slice(offset, offset + Number(query.limit)) });
+    }
+    if (parsed.pathname === "/api/groups") {
+      const names = [...new Set(jobs.map((j) => j.group))];
+      const ended = jobs.filter((j) => TERMINAL.has(j.phase));
+      return jsonResponse({
+        groups: names.map((name) => ({ name, ended_jobs: ended.filter((j) => j.group === name).length })),
+      });
+    }
     if (url.endsWith("/api/waits")) {
       return jsonResponse({ waits: jobs.flatMap(j => j.pending_waits.map(w => ({ ...w, job_id: j.job_id }))) });
     }

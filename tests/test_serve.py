@@ -351,6 +351,29 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
         assert _stats(group="other") == [] and _stats(workflow="other") == []
         assert client.get("/api/stats?since=yesterday").status_code == 422
 
+        assert len(_stats(limit="1")) == 1 and _stats(limit="1", offset="1") == []
+        assert client.get("/api/stats?limit=501").status_code == 422
+        summary = client.get("/api/stats/summary?group=grp").json()
+        assert summary["phases"] == [{"phase": "waiting", "jobs": 1, "flags": {}}]
+        assert client.get("/api/stats/summary?group=other").json()["phases"] == []
+        assert client.get("/api/stats/summary?limit=1").status_code == 422
+
+
+def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
+    with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
+        open_id = str(sup.engine.start("demo", {"name": "open"}).job_id)
+        ended = sup.engine.start("demo", {"name": "ended"}).job_id
+        sup.engine.abandon(ended)
+
+        def _ids(query: str) -> list[str]:
+            return [job["job_id"] for job in client.get(f"/api/jobs?{query}").json()["jobs"]]
+
+        assert _ids("ended=false") == [open_id]
+        assert _ids("ended=true&sort=updated") == [str(ended)]
+        assert _ids(f"related_to={open_id}") == []
+        assert client.get("/api/jobs?sort=bogus").status_code == 422
+        assert client.get("/api/groups").json() == {"groups": [{"name": "grp", "ended_jobs": 1}]}
+
 
 @pytest.mark.usefixtures("isolate_git_env")
 def test_code_start_rejects_missing_checkout_and_persists_valid_target(tmp_path: Path) -> None:

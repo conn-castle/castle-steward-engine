@@ -32,7 +32,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -67,7 +67,7 @@ from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.sdk.graph import WorkflowDescription
 from castle_steward_engine.sdk.waits import NonBlankStr, is_safe_artifact_name
 from castle_steward_engine.stats import JobStats
-from castle_steward_engine.status import JobSummary, OpenWait, Phase
+from castle_steward_engine.status import GroupSummary, JobSort, JobSummary, OpenWait, Phase
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.update import (
     DEFAULT_RELEASE_URL,
@@ -192,6 +192,10 @@ class JobsResponse(_Response):
     offset: int
 
 
+class GroupsResponse(_Response):
+    groups: list[GroupSummary]
+
+
 class JobEventsResponse(_Response):
     """Replay stored JSON verbatim, including events from other engine versions."""
 
@@ -256,6 +260,9 @@ class _JobsQuery(BaseModel):
     phase: Phase | None = None
     group: str | None = None
     workflow: str | None = None
+    ended: bool | None = None
+    related_to: UUID | None = None
+    sort: JobSort = JobSort.CREATED
     limit: int = Field(default=100, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -267,13 +274,18 @@ class _WaitsQuery(BaseModel):
     workflow: str | None = None
 
 
-class _StatsQuery(BaseModel):
+class _StatsSummaryQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     group: str | None = None
     workflow: str | None = None
     since: AwareDatetime | None = None
     until: AwareDatetime | None = None
+
+
+class _StatsQuery(_StatsSummaryQuery):
+    limit: int | None = Field(default=None, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
 
 
 class _JobEventsQuery(BaseModel):
@@ -373,8 +385,11 @@ def _read_job_artifact(supervisor: Supervisor, job_id: UUID, name: str) -> str:
     return f"{text}\n\n[Truncated at {_MAX_ARTIFACT_VIEW_BYTES // 1024} KiB]" if truncated else text
 
 
-def _json(payload: BaseModel, status_code: int = 200) -> JSONResponse:
-    return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
+def _json(payload: BaseModel, status_code: int = 200) -> Response:
+    # Encoding in Pydantic is several times faster than `JSONResponse`, which blocks the event loop.
+    return Response(
+        payload.model_dump_json(), status_code=status_code, media_type="application/json"
+    )
 
 
 def _json_error_handler(status_code: int) -> Any:
@@ -576,10 +591,17 @@ class _ApiHandlers:
             phase=query.phase,
             group=query.group,
             workflow=query.workflow,
+            ended=query.ended,
+            related_to=query.related_to,
+            sort=query.sort,
             limit=query.limit,
             offset=query.offset,
         )
         return _json(JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset))
+
+    async def get_groups(self, _request: Request) -> Response:
+        groups = await run_in_threadpool(self._supervisor.list_groups)
+        return _json(GroupsResponse(groups=groups))
 
     async def post_jobs(self, request: Request) -> Response:
         payload = await _validate_body(CreateJobRequest, request)
@@ -699,8 +721,21 @@ class _ApiHandlers:
             workflow=query.workflow,
             since=query.since,
             until=query.until,
+            limit=query.limit,
+            offset=query.offset,
         )
         return _json(StatsResponse(stats=rows))
+
+    async def get_stats_summary(self, request: Request) -> Response:
+        query = _validate_query(_StatsSummaryQuery, request)
+        summary = await run_in_threadpool(
+            self._supervisor.stats_summary,
+            group=query.group,
+            workflow=query.workflow,
+            since=query.since,
+            until=query.until,
+        )
+        return _json(summary)
 
     async def _stream_events(self, request: Request) -> AsyncIterator[dict[str, str]]:
         loop, wake_event = asyncio.get_running_loop(), asyncio.Event()
@@ -823,8 +858,10 @@ def create_app(
             )
             for action in ("pause", "resume", "abandon")
         ),
+        Route("/api/groups", handlers.get_groups, methods=["GET"]),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/stats", handlers.get_stats, methods=["GET"]),
+        Route("/api/stats/summary", handlers.get_stats_summary, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
         Mount("/", app=_RevalidatingStaticFiles(directory=_UI_DIR, html=True)),
     ]

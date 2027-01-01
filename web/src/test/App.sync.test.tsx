@@ -395,9 +395,6 @@ describe("App live updates", () => {
     await releaseRefresh({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null });
     Object.assign(local, { phase: "pausing", last_error: "boom" }); // Failed, but still holding the job lock.
     await emit(0, 0, "ready");
-    // A truncated list proves nothing about jobs it omits, which can still alert.
-    jobs.splice(0, 1, ...Array(500).fill(makeJob("other", "Other job")));
-    await emit(0, 0, "ready");
     expect(Notify.mock.instances[0].close).not.toHaveBeenCalled();
     await emit(0, 2, "job_failed");
     expect(Notify).toHaveBeenCalledTimes(2);

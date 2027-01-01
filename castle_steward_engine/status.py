@@ -28,6 +28,13 @@ class Phase(StrEnum):
     COMPLETED = "completed"
 
 
+class JobSort(StrEnum):
+    """Newest-first job list order."""
+
+    CREATED = "created"
+    UPDATED = "updated"
+
+
 class TurnStatus(StrEnum):
     RESERVED = "reserved"
     RUNNING = "running"
@@ -118,6 +125,26 @@ class JobSummary(BaseModel):
     created_at: str
     updated_at: str
     ended_at: str | None = None
+
+
+class GroupSummary(BaseModel):
+    """One job group and how many of its jobs have ended."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    ended_jobs: int
+
+
+class JobActivity(BaseModel):
+    """Time and wait totals derived from one job's events."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    engine_seconds: float = Field(ge=0.0)
+    human_wait_seconds: float = Field(ge=0.0)
+    planned_wait_count: int = Field(ge=0)
+    escalation_wait_count: int = Field(ge=0)
 
 
 class JobStatus(JobSummary):

@@ -6,9 +6,13 @@ import { type CodingWorkflowStats, parseCodingStats } from "../api";
 import { App } from "../App";
 import { StatsPane } from "../components/StatsPane";
 import { getDetailScrollContainer } from "../components/Timeline";
-import type { JobStats, Phase } from "../types";
+import type { JobStats, Phase, StatsSummary } from "../types";
 import { makeWaitJob, makeLocalDevice, jobSummaryDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
+
+const noTotals: StatsSummary = {
+  cost_usd: null, engine_seconds: 0, human_wait_seconds: 0, phases: [], evaluations: [],
+};
 
 describe("Statistics pane", () => {
   const rating = (model: string, n: number) => ({
@@ -26,17 +30,41 @@ describe("Statistics pane", () => {
     { evaluations: [{ ...rating("astra", 8), model: null }] },
     { evaluations: [{ ...rating("astra", 8), scores: {} }] },
     { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
-  ])("isolates malformed peer evaluations ($evaluations) from older peers", async (bad) => {
+  ])("isolates malformed peer evaluations ($evaluations)", async (bad) => {
     const localDevice = makeLocalDevice();
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
-    const job = { ...makeWaitJob(), title: "Older peer job", workflow_stats: null,
+    const job = { ...makeWaitJob(), title: "Local job", evaluations: [], workflow_stats: null,
       engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
-    vi.stubGlobal("fetch", async (url: string) =>
-      jsonResponse({ stats: [new URL(url, location.origin).origin === peer.baseUrl ? { ...job, ...bad } : job] }));
+    vi.stubGlobal("fetch", async (url: string) => {
+      const { origin, pathname } = new URL(url, location.origin);
+      if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
+      return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job] });
+    });
     render(<StatsPane devices={[localDevice, peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     expect((await screen.findByRole("alert")).textContent).toContain("Remote: Malformed /api/stats evaluations");
-    expect(screen.getByText("Older peer job")).toBeTruthy();
+    expect(screen.getByText("Local job")).toBeTruthy();
     expect(screen.getByText("Avg Retro").nextElementSibling?.textContent).toBe("—");
+  });
+
+  it("loads rows a page at a time and drops repeats when new jobs shift a page", async () => {
+    const jobs = Array.from({ length: 150 }, (_, n): JobStats => ({
+      ...jobSummaryDefaults, ...makeWaitJob(), job_id: `job-${n}`, title: `Job ${n}`, evaluations: [], workflow_stats: null,
+      created_at: new Date(Date.UTC(2026, 0, 2) - n * 60_000).toISOString(),
+      engine_seconds: 0, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0,
+    }));
+    vi.stubGlobal("fetch", async (url: string) => {
+      const { pathname, searchParams } = new URL(url, location.origin);
+      if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
+      const offset = Number(searchParams.get("offset"));
+      return jsonResponse({ stats: jobs.slice(offset, offset + Number(searchParams.get("limit"))) });
+    });
+    render(<StatsPane devices={[makeLocalDevice()]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
+    const more = await screen.findByRole("button", { name: "Load more" });
+    expect(screen.getAllByRole("row")).toHaveLength(101);
+    jobs.unshift({ ...jobs[0], job_id: "new", title: "New job" });
+    fireEvent.click(more);
+    await waitFor(() => expect(screen.getAllByRole("row")).toHaveLength(151));
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   });
 
   it("accepts stats serialized by the coding plugin", () => {
@@ -81,11 +109,22 @@ describe("Statistics pane", () => {
       workflow_stats: ws,
       evaluations: [],
     });
-    // Served oldest-first; the pane must show newest-first.
+    // Served oldest-first; the pane must show newest-first. Its totals cover jobs not listed here.
+    const totals: StatsSummary = {
+      cost_usd: 99.5, engine_seconds: 7200, human_wait_seconds: 60,
+      phases: [
+        { phase: "completed", jobs: 900, flags: {} },
+        { phase: "failed", jobs: 3, flags: { pr_merged: 1 } },
+        { phase: "abandoned", jobs: 5, flags: { pr_merged: 2 } },
+        { phase: "running", jobs: 1, flags: { pr_merged: 1 } },
+        { phase: "waiting", jobs: 1, flags: {} },
+      ],
+      evaluations: [{ kind: "pr_retrospective", average: 7.42, jobs: 800 }, { kind: "other", average: 1, jobs: 9 }],
+    };
     const stats = [
       { ...stat(1, "Shipped", "completed", { ...coding }), workflow: "code-v2" },
       stat(2, "Merged then failed", "failed", { ...coding, pr_url: "javascript:alert(1)" }),
-      { ...stat(3, "Broke", "failed", { runs: 2 }), workflow: "demo", evaluations: [rating("other", 1)] },
+      { ...stat(3, "Broke", "failed", { runs: 2 }), workflow: "demo" },
       { ...stat(4, "Dropped", "abandoned", { ...coding, pr_merged: false }), workflow: "single-agent-code" },
       stat(5, "In flight", "running", { unexpected: 1 }),
     ];
@@ -99,11 +138,10 @@ describe("Statistics pane", () => {
       jobs: [listed],
       respond(url) {
         if (url.startsWith("/api/stats")) {
+          if (failStats) return jsonResponse({ error: "boom" }, 500);
+          if (url.startsWith("/api/stats/summary")) return jsonResponse(url.includes("since=") ? noTotals : totals);
           statsUrls.push(url);
-          if (!failStats && url.includes("since=")) {
-            return jsonResponse({ stats: stats.map((job) => ({ ...job, evaluations: undefined })) });
-          }
-          return failStats ? jsonResponse({ error: "boom" }, 500) : jsonResponse({ stats });
+          return jsonResponse({ stats });
         }
         const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
         if (job) return jsonResponse({ ...job, pending_waits: [] });
@@ -124,13 +162,16 @@ describe("Statistics pane", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
-    expect(statsUrls).toEqual(["/api/stats"]);
+    expect(statsUrls).toEqual(["/api/stats?limit=100&offset=0"]);
 
     const rows = screen.getAllByRole("row").slice(1);
     expect(rows.map((r) => within(r).getByRole("img").getAttribute("aria-label"))).toEqual([
       "Ongoing", "Abandoned", "Failed", "Merged with issue", "Completed",
     ]);
-    expect(screen.getByText("Failed", { selector: ".stats-count" }).textContent).toBe("Failed1");
+    const counts = [...document.querySelectorAll(".stats-count")].map((c) => c.textContent);
+    expect(counts).toEqual(["Completed900", "Merged with issue3", "Failed2", "Abandoned3", "Ongoing2"]);
+    const tiles = [...document.querySelectorAll(".stat-tile-value")].map((t) => t.textContent);
+    expect(tiles).toEqual(["910", "$99.50", "7.4 (N=800)", "2h", "1m"]);
 
     const shipped = rows[4];
     const title = within(shipped).getByRole("link", { name: "Shipped" });
@@ -146,7 +187,6 @@ describe("Statistics pane", () => {
     expect(within(rows[3]).queryByRole("link", { name: "#42" })).toBeNull();
     expect(within(rows[3]).getByText("#42")).toBeTruthy();
     expect(within(rows[2]).getAllByText("\u2014")).toHaveLength(6);
-    expect(screen.getByText("7.4 (N=2)")).toBeTruthy();
     expect(rows[3].querySelector("summary")?.textContent).toBe("6.0 · 1/2 raters");
     const details = shipped.querySelector("details")!;
     details.scrollIntoView = vi.fn();
@@ -161,7 +201,7 @@ describe("Statistics pane", () => {
     expect(within(rows[0]).getByText("Unrecognized stats")).toBeTruthy();
 
     fireEvent.click(within(screen.getByLabelText("Scopes and groups")).getByRole("button", { name: /repo-a/ }));
-    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a"));
+    await waitFor(() => expect(statsUrls.at(-1)).toBe("/api/stats?group=repo-a&limit=100&offset=0"));
     fireEvent.click(await screen.findByRole("button", { name: "24h" }));
     await waitFor(() => expect(statsUrls.at(-1)).toContain("since="));
     const params = new URL(statsUrls.at(-1)!, "http://x").searchParams;

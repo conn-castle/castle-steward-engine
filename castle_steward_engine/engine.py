@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import batched
@@ -59,7 +60,14 @@ from castle_steward_engine.sdk.waits import (
     validate_wait_reply,
 )
 from castle_steward_engine.sdk.workflow import Workflow, load_workflow, load_workflows
-from castle_steward_engine.stats import ACTIVITY_EVENT_TYPES, JobStats, derive_job_stats
+from castle_steward_engine.stats import (
+    ACTIVITY_EVENT_TYPES,
+    FINAL_EVENT_TYPES,
+    JobStats,
+    PhaseStats,
+    StatsSummary,
+    derive_job_activity,
+)
 from castle_steward_engine.status import (
     ActiveTurnInfo,
     CheckpointSummary,
@@ -67,7 +75,9 @@ from castle_steward_engine.status import (
     CompatibilityIssue,
     DesiredState,
     DrainReason,
+    JobActivity,
     JobStatus,
+    JobSummary,
     PendingWait,
     Phase,
     RunResult,
@@ -947,29 +957,91 @@ class Engine:
         workflow: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[JobStats]:
         """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
         now = datetime.now(UTC)
         jobs = self.store.list_job_snapshots(
+            group=group, workflow=workflow, since=since, until=until, limit=limit, offset=offset
+        )
+        job_ids = [job.job_id for job, _ in jobs]
+        evaluations = self.store.list_evaluations(job_ids)
+        activity = self.store.saved_activity(job_ids)
+        activity |= self._derive_activity(
+            [job for job, _ in jobs if job.job_id not in activity], now=now
+        )
+        return [
+            JobStats(
+                **dict(job),
+                **dict(activity[job.job_id]),
+                evaluations=evaluations.get(job.job_id, []),
+                workflow_stats=self._workflow_stats(record),
+            )
+            for job, record in jobs
+        ]
+
+    def stats_summary(
+        self,
+        *,
+        group: str | None = None,
+        workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> StatsSummary:
+        """Total the statistics of every job created in `[since, until)`."""
+        unsaved = self.store.list_job_snapshots(
+            group=group, workflow=workflow, since=since, until=until, activity_unsaved=True
+        )
+        activity = self._derive_activity([job for job, _ in unsaved], now=datetime.now(UTC))
+        # Deriving saved the final ones, so this total already includes those jobs.
+        saved = self.store.saved_activity(list(activity))
+        total = self.store.saved_stats_summary(
             group=group, workflow=workflow, since=since, until=until
         )
-        rows: list[JobStats] = []
+        jobs: Counter[Phase] = Counter()
+        flags: defaultdict[Phase, Counter[str]] = defaultdict(Counter)
+        for phase in total.phases:
+            jobs[phase.phase] += phase.jobs
+            flags[phase.phase].update(phase.flags)
+        live = [(job, record) for job, record in unsaved if job.job_id not in saved]
+        for job, record in live:
+            jobs[job.phase] += 1
+            if job.phase != Phase.COMPLETED:
+                stats = self._workflow_stats(record) or {}
+                flags[job.phase].update(key for key, value in stats.items() if value is True)
+        times = [activity[job.job_id] for job, _ in live]
+        return total.model_copy(
+            update={
+                "engine_seconds": total.engine_seconds + sum(t.engine_seconds for t in times),
+                "human_wait_seconds": total.human_wait_seconds
+                + sum(t.human_wait_seconds for t in times),
+                "phases": [
+                    PhaseStats(phase=phase, jobs=count, flags=dict(flags[phase]))
+                    for phase, count in jobs.items()
+                ],
+            }
+        )
+
+    def _derive_activity(
+        self, jobs: Sequence[JobSummary], *, now: datetime
+    ) -> dict[UUID, JobActivity]:
+        """Replay activity events, saving the results that can no longer change."""
+        activity: dict[UUID, JobActivity] = {}
         for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
-            job_ids = [job.job_id for job, _ in batch]
-            evaluations = self.store.list_evaluations(job_ids)
-            events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
-            for job, record in batch:
-                rows.append(
-                    derive_job_stats(
-                        job,
-                        map(parse_run_event, events.pop(job.job_id, ())),
-                        now=now,
-                        workflow_stats=self._workflow_stats(record),
-                        evaluations=evaluations.pop(job.job_id, None),
-                    )
-                )
-            del events, evaluations
-        return rows
+            final: dict[UUID, JobActivity] = {}
+            payloads = self.store.event_payloads_for_jobs(
+                [job.job_id for job in batch], types=ACTIVITY_EVENT_TYPES
+            )
+            for job in batch:
+                events = [parse_run_event(raw) for raw in payloads.pop(job.job_id, ())]
+                derived = derive_job_activity(events, phase=job.phase, now=now)
+                activity[job.job_id] = derived
+                if any(event.type in FINAL_EVENT_TYPES for event in events):
+                    final[job.job_id] = derived
+            del payloads
+            self.store.save_activity(final)
+        return activity
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every owned active job's checkpoint loads cleanly against current code."""

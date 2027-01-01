@@ -15,6 +15,8 @@ import {
   computeLivePill,
   filterAndSortJobs,
   getActiveDevices,
+  historyPages,
+  historyQuery,
   useDevices,
 } from "./hooks/useDevices";
 import { useJobNotifications } from "./hooks/useJobNotifications";
@@ -61,6 +63,7 @@ export function App() {
     const next = { ...viewRef.current, ...patch };
     viewRef.current = next;
     setView(next);
+    devicesState.showHistory(historyQuery(next));
     return next;
   };
 
@@ -100,8 +103,8 @@ export function App() {
     [devices, view.deviceFilter],
   );
   const jobs = useMemo(
-    () => filterAndSortJobs(pool, waitMap, view.scope, view.groupTab, view.sortBy),
-    [pool, waitMap, view.scope, view.groupTab, view.sortBy],
+    () => filterAndSortJobs(devices, waitMap, view),
+    [devices, waitMap, view],
   );
   const selectedDevice = devices.find((d) => d.id === selection.deviceId) || null;
   const filteredDevice = view.deviceFilter
@@ -409,6 +412,7 @@ export function App() {
         )}
         <Rail
           devices={devices}
+          activeDevices={activeDevices}
           pool={pool}
           scope={view.scope}
           deviceFilter={view.deviceFilter}
@@ -421,7 +425,7 @@ export function App() {
             const next = updateView({ scope: nextScope });
             shell.setRailOpen(false);
             if (!statsOpen) shell.setShowMobileDetail(false);
-            jobState.reconcileSelectionForView(next.scope, next.groupTab, next.deviceFilter);
+            jobState.reconcileSelectionForView(next);
           }}
           onToggleDeviceFilter={(devId) => {
             jobState.markBootFallbackDone();
@@ -429,7 +433,7 @@ export function App() {
             const next = updateView({ deviceFilter: nextFilter });
             shell.setRailOpen(false);
             if (!statsOpen) shell.setShowMobileDetail(false);
-            jobState.reconcileSelectionForView(next.scope, next.groupTab, next.deviceFilter);
+            jobState.reconcileSelectionForView(next);
           }}
         />
 
@@ -440,17 +444,18 @@ export function App() {
           groupTab={view.groupTab}
           sortBy={view.sortBy}
           filteredDevice={filteredDevice}
-          anyTruncated={activeDevices.some((d) => d.jobsTruncated)}
+          historyPages={historyPages(devices, view)}
           selectedDeviceId={selection.deviceId}
           selectedJobId={selection.jobId}
           statsOpen={statsOpen && !bootError}
           onToggleStats={() => setStatsView(!statsOpen)}
           onSelectGroupTab={(nextTab: GroupTab) => {
             const next = updateView({ groupTab: nextTab });
-            jobState.reconcileSelectionForView(next.scope, next.groupTab, next.deviceFilter);
+            jobState.reconcileSelectionForView(next);
           }}
           onSelectSort={(nextSort: SortBy) => updateView({ sortBy: nextSort })}
           onSelectJob={handleSelectJob}
+          onLoadMore={() => devicesState.loadMoreHistory(view.deviceFilter)}
         />
 
         {statsOpen && !bootError ? (

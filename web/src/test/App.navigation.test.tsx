@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { JobStatus, Phase } from "../types";
@@ -95,6 +95,50 @@ describe("App navigation and job selection", () => {
     location.hash = `#job=${id(4)}`;
     await screen.findByRole("heading", { name: "Code · 22222222" });
     expect(document.querySelector<HTMLDetailsElement>(".child-jobs")!.open).toBe(false);
+  });
+
+  it("pages through history from several devices without loading it all or leaving gaps", async () => {
+    const remoteUrl = "https://peer.example.ts.net";
+    const ended = (n: number, title: string, minutesAgo: number) => {
+      const time = new Date(Date.UTC(2026, 0, 2) - minutesAgo * 60_000).toISOString();
+      return makeJob(`33333333-3333-4333-8333-${String(n).padStart(12, "0")}`, title, {
+        phase: "completed", created_at: time, updated_at: time, ended_at: time,
+      });
+    };
+    const jobs = Array.from({ length: 250 }, (_, n) => ended(n, `Local ${n}`, n));
+    const old = ended(999, "Peer job", 150);
+    const { fetched, instances } = mockDashboard({
+      devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }],
+      jobs,
+      respond(url) {
+        if (url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) return jsonResponse({ jobs: [old] });
+      },
+    });
+    render(<App />);
+    const list = within(screen.getByRole("region", { name: "Job list" }));
+    const titles = () => list.getAllByRole("link").map((a) => a.querySelector(".row-title")!.textContent);
+    const historyCount = () => screen.getByRole("button", { name: /^History/ }).querySelector(".nav-count")!.textContent;
+
+    // Nothing is open, so the dashboard falls back to history and opens its newest job.
+    await screen.findByRole("heading", { name: "Local 0" });
+    await waitFor(() => expect(titles()).toHaveLength(100));
+    expect(historyCount()).toBe("250");
+    expect(titles()).not.toContain("Peer job");
+    fireEvent.click(list.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(titles()).toHaveLength(201));
+    expect(titles().slice(150, 152)).toEqual(["Local 150", "Peer job"]);
+
+    // A job that ends after its page was loaded joins the top of the list.
+    const time = "2026-01-03T00:00:00Z";
+    const done = { ...ended(500, "Just finished", 0), updated_at: time };
+    jobs.unshift(done);
+    act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 9, type: "job_completed", job_id: done.job_id, ts: time })));
+    await waitFor(() => expect(titles()[0]).toBe("Just finished"));
+    expect(historyCount()).toBe("251");
+    fireEvent.click(list.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(new Set(titles()).size).toBe(252));
+    expect(list.queryByRole("button", { name: "Load more" })).toBeNull();
+    expect(fetched.filter((key) => key.startsWith("GET /api/jobs?ended=true"))).toHaveLength(3);
   });
 
   it("toggles desktop sidebar directly and opens drawer on narrow viewports", async () => {

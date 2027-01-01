@@ -324,3 +324,33 @@ export function DecisionOptions({ question }: { question: Question }) {
     </ul>
   );
 }
+
+/** Footer for a server-paged list. */
+export function LoadMore({
+  loading,
+  errors,
+  hasMore,
+  onLoadMore,
+}: {
+  loading: boolean;
+  errors: string[];
+  hasMore: boolean;
+  onLoadMore: () => void;
+}) {
+  return (
+    <>
+      {errors.map((msg) => (
+        <div key={msg} className="error-banner" role="alert">
+          {msg}
+        </div>
+      ))}
+      {(loading || hasMore) && (
+        <div className="load-more">
+          <button type="button" className="text-btn" disabled={loading} onClick={onLoadMore}>
+            {loading ? "Loading…" : "Load more"}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}

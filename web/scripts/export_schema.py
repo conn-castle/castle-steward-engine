@@ -14,6 +14,7 @@ from castle_steward_engine.serve import (
     DevicesResponse,
     DiscoverResponse,
     ErrorResponse,
+    GroupsResponse,
     HealthResponse,
     JobEventsResponse,
     JobsResponse,
@@ -24,6 +25,7 @@ from castle_steward_engine.serve import (
     WaitsResponse,
     WorkflowsResponse,
 )
+from castle_steward_engine.stats import StatsSummary
 from castle_steward_engine.status import JobStatus
 
 
@@ -59,10 +61,12 @@ if __name__ == "__main__":
         DiscoverResponse,
         HealthResponse,
         JobsResponse,
+        GroupsResponse,
         JobStatus,
         JobEventsResponse,
         WaitsResponse,
         StatsResponse,
+        StatsSummary,
         LauncherResponse,
         WorkflowsResponse,
         ErrorResponse,

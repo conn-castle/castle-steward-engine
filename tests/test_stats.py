@@ -11,10 +11,9 @@ from uuid import uuid4
 import pytest
 
 from castle_steward_coding import git_ops, github
-from castle_steward_engine import JobSummary, Phase
+from castle_steward_engine import Phase
 from castle_steward_engine.sdk.events import RunEvent, parse_run_event
-from castle_steward_engine.stats import derive_job_stats
-from castle_steward_engine.status import DesiredState
+from castle_steward_engine.stats import derive_job_activity
 from castle_steward_engine.store import Store
 from tests.conftest import commit, git, init_repo
 
@@ -39,19 +38,6 @@ _WITHDRAW = {"wait_id": "w2", "node": "ask"}
 
 def _m(minute: int) -> datetime:
     return _START + timedelta(minutes=minute)
-
-
-def _job(phase: Phase = Phase.RUNNING) -> JobSummary:
-    ts = _START.isoformat()
-    return JobSummary(
-        job_id=_JOB_ID,
-        workflow="demo",
-        group="grp",
-        phase=phase,
-        desired_state=DesiredState.ACTIVE,
-        created_at=ts,
-        updated_at=ts,
-    )
 
 
 def _timeline(*steps: tuple[int, str, dict[str, Any]]) -> list[RunEvent]:
@@ -160,7 +146,7 @@ def _timeline(*steps: tuple[int, str, dict[str, Any]]) -> list[RunEvent]:
         ),
     ],
 )
-def test_derive_job_stats_activity(
+def test_derive_job_activity(
     phase: Phase,
     now_min: int,
     steps: list[tuple[int, str, dict[str, Any]]],
@@ -168,7 +154,7 @@ def test_derive_job_stats_activity(
     want_wait: int,
     want_waits: tuple[int, int],
 ) -> None:
-    st = derive_job_stats(_job(phase), _timeline(*steps), now=_m(now_min))
+    st = derive_job_activity(_timeline(*steps), phase=phase, now=_m(now_min))
     assert (st.engine_seconds, st.human_wait_seconds) == (want_engine * 60, want_wait * 60)
     assert (st.planned_wait_count, st.escalation_wait_count) == want_waits
 

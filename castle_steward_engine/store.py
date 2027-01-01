@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import batched, groupby
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -24,15 +24,17 @@ from sqlalchemy import (
     Index,
     Integer,
     UniqueConstraint,
+    case,
     delete,
     event,
     func,
     text,
+    true,
 )
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, defer
 from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
@@ -63,10 +65,14 @@ from castle_steward_engine.sdk.events import (
 from castle_steward_engine.sdk.job import Evaluation
 from castle_steward_engine.sdk.providers import AgentSpec, SandboxMode, validate_allowed_skills
 from castle_steward_engine.sdk.waits import Wait, WaitReply, parse_wait
+from castle_steward_engine.stats import EvaluationAverage, PhaseStats, StatsSummary
 from castle_steward_engine.status import (
     CheckpointSummary,
     DesiredState,
     EvaluationStats,
+    GroupSummary,
+    JobActivity,
+    JobSort,
     JobSummary,
     OpenWait,
     Phase,
@@ -123,6 +129,19 @@ class JobRecord(StoreBase, table=True):
             sqlite_where=text("ended_at IS NULL AND lock_path IS NOT NULL"),
         ),
         Index("ix_jobs_parent", "parent_job_id", "parent_task_id"),
+        Index("ix_jobs_created_at", "created_at", "job_id"),
+        Index("ix_jobs_open", "created_at", "job_id", sqlite_where=text("ended_at IS NULL")),
+        Index("ix_jobs_ended", "updated_at", "job_id", sqlite_where=text("ended_at IS NOT NULL")),
+        # Covers statistics and group counts, which would otherwise read every wide job row.
+        Index(
+            "ix_jobs_group",
+            "group_name",
+            "created_at",
+            "job_id",
+            "workflow",
+            "desired_state",
+            "ended_at",
+        ),
     )
 
     job_id: UUID = Field(primary_key=True)
@@ -185,6 +204,7 @@ class WaitRecord(StoreBase, table=True):
     __tablename__ = "waits"
     __table_args__ = (
         UniqueConstraint("job_id", "task_id", "ordinal", name="uq_waits_job_task_ordinal"),
+        Index("ix_waits_unanswered", "job_id", sqlite_where=text("answered_at IS NULL")),
     )
 
     job_id: UUID = Field(primary_key=True)
@@ -258,6 +278,7 @@ class SessionRecord(StoreBase, table=True):
 
 class TurnRecord(StoreBase, table=True):
     __tablename__ = "turns"
+    __table_args__ = (Index("ix_turns_job_cost", "job_id", "cost_usd"),)
 
     job_id: UUID = Field(primary_key=True)
     turn_key: str = Field(primary_key=True)
@@ -311,6 +332,18 @@ class EvaluationScoreRecord(StoreBase, table=True):
     )
     category: str = Field(primary_key=True)
     score: float
+
+
+class JobActivityRecord(StoreBase, table=True):
+    """An ended job's final `JobActivity`, saved so statistics do not replay its events again."""
+
+    __tablename__ = "job_activity"
+
+    job_id: UUID = Field(primary_key=True)
+    engine_seconds: float
+    human_wait_seconds: float
+    planned_wait_count: int
+    escalation_wait_count: int
 
 
 @dataclass(frozen=True)
@@ -851,6 +884,25 @@ class Store:
             for row in rows
         ]
 
+    @staticmethod
+    def _job_scope(
+        group: str | None, workflow: str | None, since: datetime | None, until: datetime | None
+    ) -> list[ColumnElement[bool]]:
+        conditions: list[ColumnElement[bool]] = []
+        if group is not None:
+            conditions.append(col(JobRecord.group_name) == group)
+        if workflow is not None:
+            conditions.append(col(JobRecord.workflow) == workflow)
+        # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
+        for name, bound in (("since", since), ("until", until)):
+            if bound is not None and (bound.tzinfo is None or bound.utcoffset() is None):
+                raise ValueError(f"{name} must be timezone-aware")
+        if since is not None:
+            conditions.append(col(JobRecord.created_at) >= since.astimezone(UTC).isoformat())
+        if until is not None:
+            conditions.append(col(JobRecord.created_at) < until.astimezone(UTC).isoformat())
+        return conditions
+
     def list_job_snapshots(
         self,
         *,
@@ -859,31 +911,46 @@ class Store:
         workflow: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        ended: bool | None = None,
+        related_to: UUID | None = None,
+        activity_unsaved: bool = False,
+        sort: JobSort = JobSort.CREATED,
         limit: int | None = None,
         offset: int = 0,
     ) -> list[tuple[JobSummary, JobRecord]]:
         """Pair each summary with the job row already read for its checkpoint data.
 
-        `since` (inclusive) and `until` (exclusive) bound `created_at`.
+        `since` (inclusive) and `until` (exclusive) bound `created_at`. `related_to` selects that
+        job's parent and children, and `activity_unsaved` the jobs without `saved_activity`.
+        The rows omit `input_json`, which can be large.
         """
         if offset < 0:
             raise ValueError(f"offset must be >= 0, got {offset}")
         if limit is not None and limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
-        stmt = select(JobRecord)
-        if group is not None:
-            stmt = stmt.where(col(JobRecord.group_name) == group)
-        if workflow is not None:
-            stmt = stmt.where(col(JobRecord.workflow) == workflow)
-        # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
-        for name, bound in (("since", since), ("until", until)):
-            if bound is not None and (bound.tzinfo is None or bound.utcoffset() is None):
-                raise ValueError(f"{name} must be timezone-aware")
-        if since is not None:
-            stmt = stmt.where(col(JobRecord.created_at) >= since.astimezone(UTC).isoformat())
-        if until is not None:
-            stmt = stmt.where(col(JobRecord.created_at) < until.astimezone(UTC).isoformat())
-        stmt = stmt.order_by(col(JobRecord.created_at).desc(), col(JobRecord.job_id).desc())
+        stmt = (
+            select(JobRecord)
+            .options(defer(cast(Any, JobRecord.input_json), raiseload=True))
+            .where(*self._job_scope(group, workflow, since, until))
+        )
+        if ended is not None:
+            ended_at = col(JobRecord.ended_at)
+            stmt = stmt.where(ended_at.is_not(None) if ended else ended_at.is_(None))
+        if related_to is not None:
+            parent = select(JobRecord.parent_job_id).where(col(JobRecord.job_id) == related_to)
+            stmt = stmt.where(
+                or_(
+                    col(JobRecord.parent_job_id) == related_to,
+                    col(JobRecord.job_id) == parent.scalar_subquery(),
+                )
+            )
+        if activity_unsaved:
+            saved = select(JobActivityRecord.job_id).where(
+                col(JobActivityRecord.job_id) == col(JobRecord.job_id)
+            )
+            stmt = stmt.where(~saved.exists())
+        order = col(JobRecord.updated_at if sort == JobSort.UPDATED else JobRecord.created_at)
+        stmt = stmt.order_by(order.desc(), col(JobRecord.job_id).desc())
         warning_counts: dict[UUID, int] = {}
         cost_totals: dict[UUID, float | None] = {}
         with self._read_session() as session:
@@ -936,12 +1003,15 @@ class Store:
         workflow: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        ended: bool | None = None,
+        related_to: UUID | None = None,
+        sort: JobSort = JobSort.CREATED,
         limit: int | None = None,
         offset: int = 0,
     ) -> list[JobSummary]:
         """List jobs with canonical phases derived directly from SQLite and per-job locks.
 
-        `since` (inclusive) and `until` (exclusive) bound `created_at`.
+        Filters are documented on `list_job_snapshots`.
         """
         return [
             summary
@@ -951,10 +1021,20 @@ class Store:
                 workflow=workflow,
                 since=since,
                 until=until,
+                ended=ended,
+                related_to=related_to,
+                sort=sort,
                 limit=limit,
                 offset=offset,
             )
         ]
+
+    def list_groups(self) -> list[GroupSummary]:
+        """Return every job group by name with its ended job count."""
+        name = col(JobRecord.group_name)
+        stmt = select(name, func.count(col(JobRecord.ended_at))).group_by(name).order_by(name)
+        with self._read_session() as session:
+            return [GroupSummary(name=name, ended_jobs=n) for name, n in session.exec(stmt)]
 
     def list_open_waits(
         self, *, group: str | None = None, workflow: str | None = None
@@ -1618,27 +1698,131 @@ class Store:
             if added:
                 session.commit()
 
+    def saved_activity(self, job_ids: Sequence[UUID]) -> dict[UUID, JobActivity]:
+        """Return the saved activity of ended jobs, omitting jobs that have none yet."""
+        result: dict[UUID, JobActivity] = {}
+        with self._read_session() as session:
+            for batch in batched(job_ids, _SQLITE_IN_BATCH, strict=False):
+                stmt = select(JobActivityRecord).where(col(JobActivityRecord.job_id).in_(batch))
+                for row in session.exec(stmt):
+                    result[row.job_id] = JobActivity(**row.model_dump(exclude={"job_id"}))
+        return result
+
+    def save_activity(self, activity: Mapping[UUID, JobActivity]) -> None:
+        """Save the final activity of ended jobs. It never changes, so existing rows are kept."""
+        if not activity:
+            return
+        rows = [{"job_id": job_id, **item.model_dump()} for job_id, item in activity.items()]
+        with self._write_session() as session:
+            session.connection().execute(
+                sqlite_insert(JobActivityRecord).on_conflict_do_nothing(), rows
+            )
+            session.commit()
+
+    def saved_stats_summary(
+        self,
+        *,
+        group: str | None = None,
+        workflow: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> StatsSummary:
+        """Total a statistics scope in SQL. Phases and times cover only `saved_activity`."""
+        scope = self._job_scope(group, workflow, since, until)
+        job_id = col(JobRecord.job_id)
+        has_activity = col(JobActivityRecord.job_id) == job_id
+        abandoned = col(JobRecord.desired_state) == DesiredState.ABANDONED
+        ended_stmt = (
+            select(
+                abandoned,
+                func.count(),
+                func.sum(JobActivityRecord.engine_seconds),
+                func.sum(JobActivityRecord.human_wait_seconds),
+            )
+            .join(JobActivityRecord, has_activity)
+            .where(*scope)
+            .group_by(abandoned)
+        )
+        # Selecting IDs first lets SQLite use an index instead of reading every wide job row.
+        abandoned_ids = (
+            select(job_id)
+            .join(JobActivityRecord, has_activity)
+            .where(*scope, abandoned)
+            .correlate(None)
+        )
+        # An unreadable summary loses only its own job's flags.
+        summary = col(JobRecord.checkpoint_summary_json)
+        stat = func.json_each(
+            case((func.json_valid(summary) == 1, summary)), "$.workflow_stats"
+        ).table_valued("key", "type")
+        flags_stmt = (
+            select(stat.c.key, func.count())
+            .select_from(JobRecord)
+            .join(stat, true())
+            .where(job_id.in_(abandoned_ids), stat.c.type == "true")
+            .group_by(stat.c.key)
+        )
+        cost_stmt = select(func.sum(TurnRecord.cost_usd))
+        if scope:
+            cost_stmt = cost_stmt.join(JobRecord, job_id == col(TurnRecord.job_id)).where(*scope)
+        kind = col(EvaluationRecord.kind)
+        ratings = (
+            select(job_id, kind, func.avg(EvaluationScoreRecord.score).label("score"))
+            .join(EvaluationRecord, col(EvaluationRecord.job_id) == job_id)
+            .join(EvaluationScoreRecord)
+            .where(*scope)
+            .group_by(col(EvaluationRecord.id))
+            .subquery()
+        )
+        jobs = (
+            select(ratings.c.kind, func.avg(ratings.c.score).label("score"))
+            .group_by(ratings.c.job_id, ratings.c.kind)
+            .subquery()
+        )
+        average_stmt = select(jobs.c.kind, func.avg(jobs.c.score), func.count()).group_by(
+            jobs.c.kind
+        )
+        with self._read_session() as session:
+            ended = session.exec(ended_stmt).all()
+            flags = {key: int(count) for key, count in session.exec(flags_stmt)}
+            return StatsSummary(
+                cost_usd=session.exec(cost_stmt).one(),
+                engine_seconds=sum(row[2] for row in ended),
+                human_wait_seconds=sum(row[3] for row in ended),
+                phases=[
+                    PhaseStats(phase=Phase.ABANDONED, jobs=count, flags=flags)
+                    if is_abandoned
+                    else PhaseStats(phase=Phase.COMPLETED, jobs=count, flags={})
+                    for is_abandoned, count, _, _ in ended
+                ],
+                evaluations=[
+                    EvaluationAverage(kind=name, average=average, jobs=count)
+                    for name, average, count in session.exec(average_stmt)
+                ],
+            )
+
     def list_evaluations(self, job_ids: Sequence[UUID]) -> dict[UUID, list[EvaluationStats]]:
         """Load ratings and scores together, below SQLite's host parameter limit."""
         if not job_ids:
             return {}
         result: dict[UUID, list[EvaluationStats]] = {}
+        score = EvaluationScoreRecord
         with self._read_session() as session:
             for batch in batched(dict.fromkeys(job_ids), _SQLITE_IN_BATCH, strict=False):
                 # Evaluation requires scores and sync_evaluations commits them with the rating.
                 rows = session.exec(
-                    select(EvaluationRecord, EvaluationScoreRecord)
-                    .join(EvaluationScoreRecord)
+                    select(EvaluationRecord, score.category, score.score)
+                    .join(score)
                     .where(col(EvaluationRecord.job_id).in_(batch))
-                    .order_by(col(EvaluationRecord.id), col(EvaluationScoreRecord.category))
+                    .order_by(col(EvaluationRecord.id), col(score.category))
                 )
                 for _, group in groupby(rows, key=lambda row: row[0].id):
-                    scores = list(group)
-                    record = scores[0][0]
+                    ratings = list(group)
+                    record = ratings[0][0]
                     result.setdefault(record.job_id, []).append(
                         EvaluationStats(
                             **record.model_dump(exclude={"id", "job_id"}),
-                            scores={score.category: score.score for _, score in scores},
+                            scores={category: score for _, category, score in ratings},
                         )
                     )
         return result

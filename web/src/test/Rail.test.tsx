@@ -36,6 +36,7 @@ describe("Rail counts", () => {
     const renderRail = (devs: DeviceInfo[]) => (
       <Rail
         devices={devs}
+        activeDevices={devs}
         pool={poolOf(devs)}
         scope="active"
         deviceFilter={null}
