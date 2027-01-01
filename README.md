@@ -67,8 +67,11 @@ no null, so to load every skill for a role, set it to `null` in one of the JSON 
 - **Blocked PRs:** a repository admin can choose **Admin merge** on the PR decision card. It runs
   `gh pr merge --admin` for the confirmed commit only. A GitHub ruleset can still refuse it.
 - **Upgrading:** versioned installs keep open jobs on the version that started them. Editable
-  checkouts do not, so finish open jobs first. Shared `STEW_ENGINE_CODING_ROUTING` overrides must
-  match the new version's profile names.
+  checkouts do not, so finish open jobs first. Also finish or abandon open jobs before manually
+  installing a version with a higher `schema_epoch` (see `stew-engine version`); only the
+  auto-updater waits for them. If the daemon then refuses to start because jobs are open, run
+  `stew-engine rollback`, restart it, and finish or abandon them. Shared
+  `STEW_ENGINE_CODING_ROUTING` overrides must match the new version's profile names.
 - **Rolling back:** let jobs queued for a merge finish first. Versions without merge queueing
   restart them repeatedly.
 - **Extra wheel updates:** the daemon keeps a manually installed extra wheel unless
