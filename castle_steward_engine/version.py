@@ -18,7 +18,7 @@ PACKAGE_NAME = "castle-steward-engine"
 # without a SQL server_default, performs an Alembic batch table rewrite, or removes/renames/adds
 # a required field on a stored JSON payload. Adding a new `Wait` or `RunEvent` union variant also
 # breaks older-version deserialization on rollback unless `SCHEMA_EPOCH` is bumped.
-SCHEMA_EPOCH: int = 1
+SCHEMA_EPOCH: int = 2
 
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 
