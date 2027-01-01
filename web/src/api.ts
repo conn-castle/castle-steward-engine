@@ -22,6 +22,8 @@ import type {
   ReplyRequest,
   StatsResponse,
   StatsSummary,
+  UnfinishedStats,
+  UnfinishedStatsResponse,
   WaitsResponse,
   WorkflowDescription,
   WorkflowsResponse,
@@ -127,26 +129,19 @@ async function fetchJobs(
   return { rows: res.jobs, total: res.total ?? 0, asOf: res.as_of };
 }
 
-/** Every matching row as of the first page, whose total lets the rest load together. */
-async function fetchAll<T>(
-  load: (page: Omit<PageRequest, "signal">) => Promise<ServerPage<T>>,
-): Promise<{ rows: T[]; asOf: string }> {
-  const limit = MAX_PAGE_SIZE;
-  const first = await load({ offset: 0, limit, asOf: null });
-  const offsets: number[] = [];
-  for (let n = limit; n < first.total; n += limit) offsets.push(n);
-  const rest = await Promise.all(
-    offsets.map((offset) => load({ offset, limit, asOf: first.asOf })),
-  );
-  return { rows: [first, ...rest].flatMap((page) => page.rows), asOf: first.asOf };
-}
-
+/** Every matching job as of the first page, whose total lets the rest load together. */
 async function fetchAllJobs(
   baseUrl: string,
   params: Parameters<typeof withQuery>[1],
 ): Promise<JobSummary[]> {
-  const { rows } = await fetchAll((page) => fetchJobs(baseUrl, params, page));
-  return rows;
+  const limit = MAX_PAGE_SIZE;
+  const first = await fetchJobs(baseUrl, params, { offset: 0, limit, asOf: null });
+  const offsets: number[] = [];
+  for (let n = limit; n < first.total; n += limit) offsets.push(n);
+  const rest = await Promise.all(
+    offsets.map((offset) => fetchJobs(baseUrl, params, { offset, limit, asOf: first.asOf })),
+  );
+  return [first, ...rest].flatMap((page) => page.rows);
 }
 
 export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
@@ -329,7 +324,7 @@ export function fetchStatsSummary(
 
 async function fetchStats(
   baseUrl: string,
-  query: Partial<StatsScope & StatsOrder> & { ended: boolean },
+  query: Partial<StatsScope & StatsOrder> & ({ ended: true } | { job_ids: string }),
   { signal, asOf, offset, limit }: PageRequest,
 ): Promise<ServerPage<JobStats>> {
   const path = withQuery("/api/stats", {
@@ -357,11 +352,35 @@ export const fetchEndedStats = (
   page: PageRequest,
 ) => fetchStats(baseUrl, { ended: true, ...query }, page);
 
-export const fetchUnfinishedStats = (
+/** What to search, sort and total for every unfinished job. `fetchUnfinishedDetails` has the rest. */
+export function fetchUnfinishedStats(
   baseUrl: string,
   scope: Omit<StatsScope, "search">,
   signal: AbortSignal,
-) => fetchAll((page) => fetchStats(baseUrl, { ended: false, ...scope }, { ...page, signal }));
+): Promise<UnfinishedStatsResponse> {
+  const path = withQuery("/api/stats/unfinished", { ...scope, rating_kind: RETROSPECTIVE });
+  return api("GET", path, undefined, baseUrl, signal);
+}
+
+/** The full rows of `listed`, keeping its order and the values it had at `asOf`. */
+export async function fetchUnfinishedDetails(
+  baseUrl: string,
+  listed: UnfinishedStats[],
+  asOf: string,
+  signal: AbortSignal,
+): Promise<(JobStats & UnfinishedStats)[]> {
+  if (listed.length === 0) return [];
+  const query = { job_ids: listed.map((job) => job.job_id).join() };
+  const page = { offset: 0, limit: listed.length, asOf: null, signal };
+  const { rows } = await fetchStats(baseUrl, query, page);
+  const details = new Map(rows.map((job) => [job.job_id, job]));
+  return listed.map((job) => {
+    const detail = details.get(job.job_id);
+    if (!detail) throw new Error(`No statistics for job ${job.job_id}`);
+    const evaluations = detail.evaluations.filter((e) => e.created_at < asOf);
+    return { ...detail, ...job, evaluations };
+  });
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

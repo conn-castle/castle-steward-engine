@@ -38,7 +38,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased, defer
-from sqlalchemy.sql.expression import SQLColumnExpression
+from sqlalchemy.sql.expression import SQLColumnExpression, Subquery
 from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
@@ -918,6 +918,8 @@ class Store:
             conditions.append(col(JobRecord.group_name) == group)
         if (workflow := filters.get("workflow")) is not None:
             conditions.append(col(JobRecord.workflow) == workflow)
+        if (job_ids := filters.get("job_ids")) is not None:
+            conditions.append(job_id.in_(job_ids))
         # `created_at` is always written by `utc_now()`, so UTC ISO-8601 strings sort by time.
         since, until, as_of = filters.get("since"), filters.get("until"), filters.get("as_of")
         for name, bound in (("since", since), ("until", until), ("as_of", as_of)):
@@ -1810,19 +1812,7 @@ class Store:
         cost_stmt = select(func.sum(TurnRecord.cost_usd)).where(
             col(TurnRecord.job_id).in_(in_scope)
         )
-        rating = EvaluationRecord
-        ratings_stmt = (
-            select(rating.job_id, rating.kind, func.avg(EvaluationScoreRecord.score).label("score"))
-            .join(EvaluationScoreRecord)
-            .where(col(rating.job_id).in_(in_scope))
-            .group_by(col(rating.id))
-        )
-        ratings = ratings_stmt.subquery()
-        jobs = (
-            select(ratings.c.kind, func.avg(ratings.c.score).label("score"))
-            .group_by(ratings.c.job_id, ratings.c.kind)
-            .subquery()
-        )
+        jobs = self._job_ratings(col(EvaluationRecord.job_id).in_(in_scope))
         average_stmt = select(jobs.c.kind, func.avg(jobs.c.score), func.count()).group_by(
             jobs.c.kind
         )
@@ -1844,6 +1834,34 @@ class Store:
                     for name, average, count in session.exec(average_stmt)
                 ],
             )
+
+    @staticmethod
+    def _job_ratings(*conditions: ColumnElement[bool]) -> Subquery:
+        """Average each job's matching ratings by kind, weighting every rater equally."""
+        rating = EvaluationRecord
+        ratings_stmt = (
+            select(rating.job_id, rating.kind, func.avg(EvaluationScoreRecord.score).label("score"))
+            .join(EvaluationScoreRecord)
+            .where(*conditions)
+            .group_by(col(rating.id))
+        )
+        ratings = ratings_stmt.subquery()
+        return (
+            select(ratings.c.job_id, ratings.c.kind, func.avg(ratings.c.score).label("score"))
+            .group_by(ratings.c.job_id, ratings.c.kind)
+            .subquery()
+        )
+
+    def average_ratings(self, kind: str, **filters: Unpack[JobFilters]) -> dict[UUID, float]:
+        """Average the `kind` ratings that each matching job had by `as_of`."""
+        in_scope = select(JobRecord.job_id).where(*self._job_conditions(**filters))
+        ratings = self._job_ratings(
+            col(EvaluationRecord.kind) == kind,
+            col(EvaluationRecord.job_id).in_(in_scope),
+            *self._before(EvaluationRecord.created_at, filters.get("as_of")),
+        )
+        with self._read_session() as session:
+            return dict(session.exec(select(ratings.c.job_id, ratings.c.score)).all())
 
     def list_evaluations(self, job_ids: Sequence[UUID]) -> dict[UUID, list[EvaluationStats]]:
         """Load ratings and scores together, below SQLite's host parameter limit."""

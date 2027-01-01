@@ -22,6 +22,7 @@ from castle_steward_engine.serve import (
     OpenReviewRequest,
     ReplyRequest,
     StatsResponse,
+    UnfinishedStatsResponse,
     WaitsResponse,
     WorkflowsResponse,
 )
@@ -66,6 +67,7 @@ if __name__ == "__main__":
         JobEventsResponse,
         WaitsResponse,
         StatsResponse,
+        UnfinishedStatsResponse,
         StatsSummary,
         LauncherResponse,
         WorkflowsResponse,

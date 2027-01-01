@@ -466,7 +466,10 @@ def _seed_stats_jobs(store: Store) -> list[UUID]:
             store.transition_desired_state(jid, DesiredState.ABANDONED, allowed_from=active)
         if n < 9:
             store.mark_ended(jid, expected_desired_states=tuple(DesiredState))
-            store.append_event(jid, JobEvent, type="job_completed" if n % 3 else "job_abandoned")
+            if n % 2:  # the others lack it, as after a crash
+                store.append_event(
+                    jid, JobEvent, type="job_completed" if n % 3 else "job_abandoned"
+                )
     store.set_last_error(ids[10], "boom")
     return ids
 
@@ -478,7 +481,8 @@ def test_stats_summary_totals_match_rows(tmp_path: Path, scope: dict[str, Any]) 
         rows = engine.stats(ended=True, **scope)
         total = engine.stats_summary(**scope)
         assert total.cost_usd == (sum(r.cost_usd or 0 for r in rows) if rows else None)
-        assert total.engine_seconds == pytest.approx(sum(r.engine_seconds for r in rows), abs=1)
+        assert total.engine_seconds == pytest.approx(sum(r.engine_seconds for r in rows))
+        assert all(r.engine_seconds > 0 for r in rows)
         flags = {p.phase: p.flags.get("merged", 0) for p in total.phases}
         assert {p.phase: p.jobs for p in total.phases} == Counter(r.phase for r in rows)
         for phase, count in flags.items():
@@ -544,6 +548,31 @@ def test_as_of_keeps_ended_rows_and_totals_while_jobs_change(tmp_path: Path) -> 
         engine.store.append_event(ids[11], JobEvent, type="job_completed")
         assert view() == before
         assert engine.stats_summary() != before[1]
+
+
+def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        as_of = datetime.now(UTC)
+        listed = engine.unfinished_stats(rating_kind="r", as_of=as_of)
+        assert [job.job_id for job in listed] == ids[:8:-1]
+        full = engine.stats(job_ids=ids[9:])
+        for job, row in zip(listed, full, strict=True):
+            scores = [mean(e.scores.values()) for e in row.evaluations]
+            assert (job.job_id, job.phase, job.cost_usd) == (row.job_id, row.phase, row.cost_usd)
+            assert job.rating == (mean(scores) if scores else None)
+            assert job.flags == (["merged"] if (row.workflow_stats or {})["merged"] else [])
+        late = Evaluation(
+            kind="r",
+            rubric_version=1,
+            rater="late",
+            agent=AgentSpec(agent="codex", model="m"),
+            scores={"x": 1},
+            summary="ok",
+        )
+        engine.store.sync_evaluations(ids[11], [late])
+        again = engine.unfinished_stats(rating_kind="r", as_of=as_of)
+        assert [job.rating for job in again] == [job.rating for job in listed]
 
 
 def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:

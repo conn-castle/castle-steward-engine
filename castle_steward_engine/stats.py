@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
@@ -20,9 +21,7 @@ from castle_steward_engine.sdk.events import (
 )
 from castle_steward_engine.status import EvaluationStats, JobActivity, JobSummary, Phase
 
-# Nothing accrues after these, so activity derived from a job that has one is final.
-FINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset({"job_completed", "job_abandoned"})
-ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = FINAL_EVENT_TYPES | frozenset(
+ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {
         "job_started",
         "job_queued",
@@ -30,6 +29,8 @@ ACTIVITY_EVENT_TYPES: Final[frozenset[str]] = FINAL_EVENT_TYPES | frozenset(
         "job_paused",
         "job_resumed",
         "job_failed",
+        "job_completed",
+        "job_abandoned",
         "wait_opened",
         "agent_wait_opened",
         "wait_withdrawn",
@@ -43,6 +44,20 @@ class JobStats(JobSummary, JobActivity):
 
     evaluations: list[EvaluationStats]
     workflow_stats: dict[str, JsonValue] | None = None
+
+
+class UnfinishedStats(JobActivity):
+    """The values of an unfinished job that the dashboard searches, sorts and totals."""
+
+    job_id: UUID
+    workflow: str
+    group: str
+    title: str | None
+    phase: Phase
+    created_at: str
+    cost_usd: float | None
+    rating: float | None  # average for the requested evaluation kind
+    flags: list[str]  # the true `workflow_stats` fields
 
 
 class PhaseStats(BaseModel):
@@ -131,10 +146,15 @@ def derive_job_activity(events: Iterable[RunEvent], *, phase: Phase, now: dateti
     `job_paused`, `job_failed`, `job_completed`, or `job_abandoned`) and pauses while any human
     wait is open. Human wait time is the wall-clock union of open waits while the job is active
     (suspended while paused, failed, or ended). Open intervals on live jobs count up to `now`.
+
+    For an ended job, `now` is when it ended. That closes its last interval even if its final
+    event, which is written just afterwards, is missing.
     """
     clock = _ActivityClock()
     for ev in events:
         clock.apply(ev)
+    if phase in (Phase.COMPLETED, Phase.ABANDONED):
+        clock.accrue(now)
 
     clock.in_run = clock.in_run and phase in (Phase.RUNNING, Phase.PAUSING)
     clock.suspended = clock.suspended or phase in (

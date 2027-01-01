@@ -128,6 +128,16 @@ def _timeline(*steps: tuple[int, str, dict[str, Any]]) -> list[RunEvent]:
             0,
             (0, 0),
         ),
+        # A job whose final event is missing still counts up to when it ended.
+        (Phase.COMPLETED, 30, [(0, "job_started", {})], 30, 0, (0, 0)),
+        (
+            Phase.ABANDONED,
+            30,
+            [(0, "job_started", {}), (10, "wait_opened", _PLANNED), (11, "job_waiting", {})],
+            10,
+            20,
+            (1, 0),
+        ),
         # Re-opening the same wait_id after withdrawal does not double-count it.
         (
             Phase.COMPLETED,

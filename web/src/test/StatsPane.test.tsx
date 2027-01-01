@@ -7,13 +7,25 @@ import { App } from "../App";
 import { StatsPane } from "../components/StatsPane";
 import { TERMINAL } from "../format";
 import { getDetailScrollContainer } from "../components/Timeline";
-import type { JobStats, Phase, StatsSummary } from "../types";
+import type { JobStats, Phase, StatsSummary, UnfinishedStats } from "../types";
 import { makeWaitJob, makeLocalDevice, jobSummaryDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 const noTotals: StatsSummary = {
   cost_usd: null, engine_seconds: 0, human_wait_seconds: 0, phases: [], evaluations: [],
 };
+
+const unfinished = (jobs: JobStats[], as_of: string, ratings: Record<string, number> = {}) =>
+  jsonResponse({
+    jobs: jobs.map((job): UnfinishedStats => ({
+      job_id: job.job_id, workflow: job.workflow, group: job.group, title: job.title ?? null,
+      phase: job.phase, created_at: job.created_at, cost_usd: job.cost_usd ?? null,
+      engine_seconds: job.engine_seconds, human_wait_seconds: job.human_wait_seconds,
+      planned_wait_count: job.planned_wait_count, escalation_wait_count: job.escalation_wait_count,
+      rating: ratings[job.job_id] ?? null, flags: job.workflow_stats?.pr_merged ? ["pr_merged"] : [],
+    })),
+    as_of,
+  });
 
 describe("Statistics pane", () => {
   const counts = () => [...document.querySelectorAll(".stats-count")].map((c) => c.textContent);
@@ -35,11 +47,12 @@ describe("Statistics pane", () => {
   ])("isolates malformed peer evaluations ($evaluations)", async (bad) => {
     const localDevice = makeLocalDevice();
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
-    const job = { ...makeWaitJob(), title: "Local job", evaluations: [], workflow_stats: null,
+    const job = { ...jobSummaryDefaults, ...makeWaitJob(), title: "Local job", evaluations: [], workflow_stats: null,
       engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
     vi.stubGlobal("fetch", async (url: string) => {
       const { origin, pathname, searchParams } = new URL(url, location.origin);
       if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
+      if (pathname === "/api/stats/unfinished") return unfinished([job], "2027-01-01T00:00:00Z");
       if (searchParams.get("ended") === "true") return jsonResponse({ stats: [], total: 0, as_of: job.created_at });
       return jsonResponse({ stats: [origin === peer.baseUrl ? { ...job, ...bad } : job], total: 1, as_of: job.created_at });
     });
@@ -49,7 +62,7 @@ describe("Statistics pane", () => {
     expect((await screen.findByText("Avg Retro")).nextElementSibling?.textContent).toBe("—");
   });
 
-  it("pages, sorts and searches every job, merging devices in the chosen order", async () => {
+  it("pages, sorts and searches every job, loading full rows only for the open page", async () => {
     const row = (job_id: string, cost_usd: number | null, ended_at: string | null = "2026-01-01T00:00:01Z"): JobStats => ({
       ...jobSummaryDefaults, ...makeWaitJob(), job_id, title: job_id, cost_usd, evaluations: [], workflow_stats: null,
       ended_at, phase: ended_at ? "completed" : "running",
@@ -58,8 +71,9 @@ describe("Statistics pane", () => {
     const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
     // Each server already returns its rows in the requested order, as of the requested time.
     const running = row("running", 97.5, null);
+    const backlog = Array.from({ length: 1000 }, (_, n) => row(`open-${n}`, null, null));
     const byCost = {
-      local: [...Array.from({ length: 60 }, (_, n) => row(`local-${n}`, 100 - n)), row("local-free", null), running],
+      local: [...Array.from({ length: 60 }, (_, n) => row(`local-${n}`, 100 - n)), running, ...backlog],
       peer: [row("peer-a", 95.5), row("peer-b", 42.5), row("peer-free", null)],
     };
     const urls: URL[] = [];
@@ -73,13 +87,17 @@ describe("Statistics pane", () => {
       if (url.pathname === "/api/stats/summary") {
         return jsonResponse({ ...noTotals, phases: [{ phase: "completed", jobs: ended.length, flags: {} }] });
       }
-      const matching = url.searchParams.get("ended") === "true" ? ended : rows.filter((r) => !ended.includes(r));
+      if (url.pathname === "/api/stats/unfinished") return unfinished(rows.filter((r) => !ended.includes(r)), as_of);
+      const ids = url.searchParams.get("job_ids")?.split(",");
+      const matching = ids ? rows.filter((r) => ids.includes(r.job_id)) : ended;
       const offset = Number(url.searchParams.get("offset"));
       return jsonResponse({ stats: matching.slice(offset, offset + 50), total: matching.length, as_of });
     });
     render(<StatsPane devices={[makeLocalDevice(), peer]} group={null} onSelectJob={vi.fn()} onMobileBack={vi.fn()} />);
     const titles = () => screen.queryAllByRole("link").map((a) => a.textContent);
-    await screen.findByText("1–50 of 65");
+    await screen.findByText("1–50 of 1,064");
+    const detailed = () => urls.flatMap((u) => u.searchParams.get("job_ids")?.split(",") ?? []);
+    expect(detailed()).toHaveLength(50);
     // Jobs that start, change or finish while the pane is open change neither its rows nor its totals.
     byCost.local.unshift({ ...row("new", 200, null), created_at: now });
     Object.assign(running, { cost_usd: 500, phase: "completed", ended_at: now });
@@ -88,12 +106,13 @@ describe("Statistics pane", () => {
     await waitFor(() => expect(titles().slice(2, 8)).toEqual(["local-2", "running", "local-3", "local-4", "peer-a", "local-5"]));
     expect(screen.getByRole("button", { name: "Sort by cost" }).closest("th")!.ariaSort).toBe("descending");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    await screen.findByText("51–65 of 65");
-    expect(titles()).toEqual([
-      ...Array.from({ length: 10 }, (_, n) => `local-${48 + n}`), "peer-b", "local-58", "local-59", "local-free", "peer-free",
+    await screen.findByText("51–100 of 1,064");
+    expect(titles().slice(0, 14)).toEqual([
+      ...Array.from({ length: 10 }, (_, n) => `local-${48 + n}`), "peer-b", "local-58", "local-59", "open-0",
     ]);
-    expect(screen.getByText("Jobs", { selector: ".stat-tile *" }).nextElementSibling?.textContent).toBe("65");
-    expect(counts()).toEqual(["Completed64", "Merged with issue0", "Failed0", "Abandoned0", "Ongoing1"]);
+    expect(detailed()).toHaveLength(150);
+    expect(screen.getByText("Jobs", { selector: ".stat-tile *" }).nextElementSibling?.textContent).toBe("1064");
+    expect(counts()).toEqual(["Completed63", "Merged with issue0", "Failed0", "Abandoned0", "Ongoing1001"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Sort by cost" }));
     await waitFor(() => expect(urls.at(-1)!.search).toMatch(/sort=cost&descending=false&.*offset=0/));
@@ -102,7 +121,7 @@ describe("Statistics pane", () => {
       .toEqual(["/api/stats", "/api/stats", "/api/stats/summary", "/api/stats/summary"]));
     // The server rejects any other parameter.
     expect([...new Set(urls.flatMap((u) => [...u.searchParams.keys()]))].sort())
-      .toEqual(["as_of", "descending", "ended", "limit", "offset", "search", "sort"]);
+      .toEqual(["as_of", "descending", "ended", "job_ids", "limit", "offset", "rating_kind", "search", "sort"]);
   });
 
   it("accepts stats serialized by the coding plugin", () => {
@@ -177,7 +196,11 @@ describe("Statistics pane", () => {
           if (failStats) return jsonResponse({ error: "boom" }, 500);
           if (url.startsWith("/api/stats/summary")) return jsonResponse(url.includes("since=") ? noTotals : totals);
           statsUrls.push(url);
-          const found = stats.toReversed().filter(({ phase }) => TERMINAL.has(phase) === url.includes("ended=true"));
+          const open = stats.toReversed().filter(({ phase }) => !TERMINAL.has(phase));
+          if (url.startsWith("/api/stats/unfinished")) {
+            return unfinished(open, "2026-01-09T00:00:00Z", { [stats[1].job_id]: 6 });
+          }
+          const found = url.includes("job_ids=") ? open : stats.toReversed().filter(({ phase }) => TERMINAL.has(phase));
           return jsonResponse({ stats: found, total: found.length, as_of: "2026-01-09T00:00:00Z" });
         }
         const job = [listed, ...stats].find((s) => url === `/api/jobs/${s.job_id}`);
@@ -200,7 +223,8 @@ describe("Statistics pane", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     await waitFor(() => expect(screen.getByText("Shipped")).toBeTruthy());
     expect(statsUrls).toEqual([
-      "/api/stats?ended=false&offset=0&limit=500",
+      "/api/stats/unfinished?rating_kind=pr_retrospective",
+      `/api/stats?job_ids=${[6, 5, 3, 2].map((n) => stats[n - 1].job_id).join("%2C")}&offset=0&limit=4`,
       "/api/stats?ended=true&sort=created&descending=true&as_of=2026-01-09T00%3A00%3A00Z&offset=0&limit=50",
     ]);
 

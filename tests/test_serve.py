@@ -346,6 +346,15 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
             "reasoning_effort": "medium",
         }
 
+        (full,) = _stats(job_ids=f"{job_id},{uuid4()}")
+        query = "group=grp&rating_kind=pr_retrospective"
+        (listed,) = client.get(f"/api/stats/unfinished?{query}").json()["jobs"]
+        assert (listed.pop("rating"), listed.pop("flags")) == (8.5, [])
+        assert listed.pop("human_wait_seconds") >= cast(float, full["human_wait_seconds"])
+        assert listed.items() <= full.items()  # without the workflow statistics and evaluations
+        assert client.get(f"/api/stats/unfinished?{query}&search=a").status_code == 422
+        assert client.get("/api/stats?job_ids=bogus").status_code == 422
+
         created_at = cast(str, row["created_at"])
         assert len(_stats(since=created_at)) == 1 and _stats(until=created_at) == []
         assert _stats(group="other") == [] and _stats(workflow="other") == []

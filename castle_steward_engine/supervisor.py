@@ -143,6 +143,7 @@ class Supervisor:
         self.list_jobs = self.engine.list_jobs
         self.inspect = self.engine.inspect
         self.stats = self.engine.stats
+        self.unfinished_stats = self.engine.unfinished_stats
         self.stats_summary = self.engine.stats_summary
         self.resolve_job_diff = self.engine.resolve_job_diff
         self.review_wait = self.engine.review_wait

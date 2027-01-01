@@ -115,11 +115,14 @@ export function App() {
   const ended = historyList({ ...view, search });
   const historyDevices = activeDevices.filter(isOnline);
   const historyPages = usePages({
-    devices: historyDevices,
+    sources: historyDevices.map((device) => ({
+      id: device.id,
+      device,
+      fetchPage: (request) => fetchEndedJobs(device.baseUrl, ended!.query, request),
+    })),
     scope: ended && (ended.query.group ?? ""),
     query: JSON.stringify(ended?.query),
     version: historyDevices.map((d) => countEnded([d])).join(),
-    fetchPage: (device, request) => fetchEndedJobs(device.baseUrl, ended!.query, request),
     compare: (a, b) => ended!.compare(a, b),
   });
   const { rows: historyRows, loading: historyLoading } = historyPages;

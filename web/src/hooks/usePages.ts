@@ -21,11 +21,16 @@ export interface Pages<T> extends LoadedPage<T> {
 
 export type DeviceRow<T> = { device: DeviceInfo; row: T };
 
-/** Where a later page starts on each device, leaving out any device an earlier page is missing. */
+/** One sorted list that pages take rows from. */
+export interface PageSource<T> {
+  id: string;
+  device: DeviceInfo;
+  fetchPage: (request: PageRequest) => Promise<ServerPage<T>>;
+}
+
+/** Where a later page starts in each source, leaving out any source an earlier page is missing. */
 interface PageStart {
-  devices: Map<string, { offset: number; asOf: string }>;
-  /** The number of `local` rows on earlier pages. */
-  local: number;
+  sources: Map<string, { offset: number; asOf: string }>;
   errors: string[];
 }
 
@@ -78,32 +83,27 @@ export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
 }
 
 /**
- * Pages through one sorted list that several devices each serve part of. Each page records how many
- * rows it took from each device, which is where the next page starts, so pages open in sequence.
+ * Pages through one sorted list that several sources each hold part of. Each page records how many
+ * rows it took from each source, which is where the next page starts, so pages open in sequence.
  * Later pages show the list as it was when the first one loaded.
  */
 export function usePages<T>({
-  devices,
+  sources,
   scope,
   query,
   version = "",
-  local = [],
-  fetchPage,
   compare,
 }: {
-  devices: DeviceInfo[];
+  sources: PageSource<T>[];
   /** What the list covers. Changing it clears the rows, and `null` turns paging off. */
   scope: string | null;
   /** Search and sort order. Changing it returns to the first page. */
   query: string;
   /** Changing it reloads the first page if that is open. */
   version?: string;
-  /** Rows already in memory to merge in, filtered and sorted for `query`. */
-  local?: DeviceRow<T>[];
-  fetchPage: (device: DeviceInfo, request: PageRequest) => Promise<ServerPage<T>>;
   compare: (a: T, b: T) => number;
 }): Pages<DeviceRow<T>> {
-  const scopeKey = scope === null ? null : JSON.stringify([scope, devices.map((d) => d.id)]);
+  const scopeKey = scope === null ? null : JSON.stringify([scope, sources.map((s) => s.id)]);
   const listKey = `${scopeKey}:${query}`;
   const [requested, setRequested] = useState({ listKey, page: 0 });
   // Reset now, so returning to an earlier search or order starts at its first page again.
@@ -113,8 +113,8 @@ export function usePages<T>({
   const [loaded, setLoaded] = useState<(LoadedPage<DeviceRow<T>> & { scope: string }) | null>(null);
   const startsRef = useRef<{ listKey: string; pages: PageStart[] }>({ listKey, pages: [] });
   const reloadKey = page === 0 ? version : "";
-  const latestRef = useRef({ devices, local, fetchPage, compare });
-  latestRef.current = { devices, local, fetchPage, compare };
+  const latestRef = useRef({ sources, compare });
+  latestRef.current = { sources, compare };
 
   useEffect(() => {
     if (scopeKey === null) return;
@@ -122,44 +122,41 @@ export function usePages<T>({
     const { pages } = startsRef.current;
     const start = page > 0 ? pages[page] : null;
     const controller = new AbortController();
-    const { local, fetchPage, compare } = latestRef.current;
-    const devices = latestRef.current.devices.filter((d) => !start || start.devices.has(d.id));
-    const startOf = (device: DeviceInfo) => start?.devices.get(device.id) ?? { offset: 0, asOf: null };
-    const localStart = start?.local ?? 0;
+    const { compare } = latestRef.current;
+    const sources = latestRef.current.sources.filter((s) => !start || start.sources.has(s.id));
+    const startOf = (id: string) => start?.sources.get(id) ?? { offset: 0, asOf: null };
     void Promise.allSettled(
-      devices.map((device) =>
-        fetchPage(device, { ...startOf(device), limit: PAGE_SIZE, signal: controller.signal }),
+      sources.map((source) =>
+        source.fetchPage({ ...startOf(source.id), limit: PAGE_SIZE, signal: controller.signal }),
       ),
     ).then((results) => {
       if (controller.signal.aborted) return;
       const served = results.flatMap((res, n) => {
         if (res.status === "rejected") return [];
-        const device = devices[n];
-        return [{ ...res.value, device, rows: res.value.rows.map((row) => ({ device, row })), taken: 0 }];
+        const { id, device } = sources[n];
+        return [{ ...res.value, id, rows: res.value.rows.map((row) => ({ device, row })), taken: 0 }];
       });
-      const held = { rows: local.slice(localStart, localStart + PAGE_SIZE), taken: 0 };
       const rows: DeviceRow<T>[] = [];
       while (rows.length < PAGE_SIZE) {
-        const ready = [held, ...served].filter((q) => q.taken < q.rows.length);
+        const ready = served.filter((q) => q.taken < q.rows.length);
         if (ready.length === 0) break;
         const next = ready.reduce((a, b) =>
           compare(b.rows[b.taken].row, a.rows[a.taken].row) < 0 ? b : a,
         );
         rows.push(next.rows[next.taken++]);
       }
-      const errors = [...(start?.errors ?? []), ...loadErrors(results, devices)];
-      const next = served.map(({ device, taken, asOf, total }) => (
-        { id: device.id, offset: startOf(device).offset + taken, asOf, total }
+      const errors = [...(start?.errors ?? []), ...loadErrors(results, sources.map((s) => s.device))];
+      const next = served.map(({ id, taken, asOf, total }) => (
+        { id, offset: startOf(id).offset + taken, asOf, total }
       ));
-      const nextLocal = localStart + held.taken;
-      pages[page + 1] = { devices: new Map(next.map((d) => [d.id, d])), local: nextLocal, errors };
+      pages[page + 1] = { sources: new Map(next.map((s) => [s.id, s])), errors };
       setLoaded({
         id,
         scope: scopeKey,
         page,
         rows,
-        total: next.reduce((sum, d) => sum + d.total, local.length),
-        hasMore: nextLocal < local.length || next.some((d) => d.offset < d.total),
+        total: next.reduce((sum, s) => sum + s.total, 0),
+        hasMore: next.some((s) => s.offset < s.total),
         errors,
       });
     });

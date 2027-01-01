@@ -61,9 +61,9 @@ from castle_steward_engine.sdk.waits import (
 from castle_steward_engine.sdk.workflow import Workflow, load_workflow, load_workflows
 from castle_steward_engine.stats import (
     ACTIVITY_EVENT_TYPES,
-    FINAL_EVENT_TYPES,
     JobStats,
     StatsSummary,
+    UnfinishedStats,
     derive_job_activity,
 )
 from castle_steward_engine.status import (
@@ -990,6 +990,34 @@ class Engine:
             for job, record in jobs
         ]
 
+    def unfinished_stats(
+        self, *, rating_kind: str, **filters: Unpack[JobFilters]
+    ) -> list[UnfinishedStats]:
+        """Summarize every matching unfinished job. `stats` adds the details, which can be large."""
+        filters["ended"] = False
+        jobs = self.store.list_job_snapshots(**filters)
+        activity = self._derive_activity([job for job, _ in jobs], now=datetime.now(UTC))
+        ratings = self.store.average_ratings(rating_kind, **filters)
+        return [
+            UnfinishedStats(
+                **dict(activity[job.job_id]),
+                job_id=job.job_id,
+                workflow=job.workflow,
+                group=job.group,
+                title=job.title,
+                phase=job.phase,
+                created_at=job.created_at,
+                cost_usd=job.cost_usd,
+                rating=ratings.get(job.job_id),
+                flags=[
+                    name
+                    for name, value in (self._workflow_stats(record) or {}).items()
+                    if value is True
+                ],
+            )
+            for job, record in jobs
+        ]
+
     def stats_summary(self, **filters: Unpack[JobFilters]) -> StatsSummary:
         """Total the statistics of every matching ended job. Unfinished jobs still change."""
         self._save_final_activity(**filters)
@@ -1004,7 +1032,7 @@ class Engine:
     def _derive_activity(
         self, jobs: Sequence[JobSummary], *, now: datetime
     ) -> dict[UUID, JobActivity]:
-        """Replay activity events, saving the results that can no longer change."""
+        """Replay activity events, saving the results of ended jobs, which can no longer change."""
         activity: dict[UUID, JobActivity] = {}
         for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
             final: dict[UUID, JobActivity] = {}
@@ -1013,9 +1041,10 @@ class Engine:
             )
             for job in batch:
                 events = [parse_run_event(raw) for raw in payloads.pop(job.job_id, ())]
-                derived = derive_job_activity(events, phase=job.phase, now=now)
+                end = datetime.fromisoformat(job.ended_at) if job.ended_at else now
+                derived = derive_job_activity(events, phase=job.phase, now=end)
                 activity[job.job_id] = derived
-                if any(event.type in FINAL_EVENT_TYPES for event in events):
+                if job.ended_at:
                     final[job.job_id] = derived
             del payloads
             self.store.save_activity(final)

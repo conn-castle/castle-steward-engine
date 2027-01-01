@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import TypedDict
@@ -53,6 +54,7 @@ class JobFilters(TypedDict, total=False):
     # Only jobs created before this, with `ended` as it was then.
     as_of: datetime | None
     related_to: UUID | None  # that job's parent and children
+    job_ids: Sequence[UUID] | None
 
 
 class TurnStatus(StrEnum):

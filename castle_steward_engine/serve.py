@@ -26,6 +26,7 @@ from pydantic import (
     AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ValidationError,
@@ -75,7 +76,7 @@ from castle_steward_engine.errors import (
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.sdk.graph import WorkflowDescription
 from castle_steward_engine.sdk.waits import NonBlankStr, is_safe_artifact_name
-from castle_steward_engine.stats import JobStats
+from castle_steward_engine.stats import JobStats, UnfinishedStats
 from castle_steward_engine.status import (
     GroupSummary,
     JobFilters,
@@ -232,6 +233,13 @@ class StatsResponse(_Response):
     as_of: datetime  # send it back for the next pages, so later changes do not shift them
 
 
+class UnfinishedStatsResponse(_Response):
+    """Every match at once, since these values keep changing and pages would not agree."""
+
+    jobs: list[UnfinishedStats]
+    as_of: datetime
+
+
 class LauncherResponse(_Response):
     url: str
 
@@ -275,6 +283,8 @@ class UpdateCheckRequest(BaseModel):
 
 
 _SearchText = Annotated[str, Field(max_length=200)]
+# Separated by commas, because a repeated query parameter keeps only its last value.
+_JobIds = Annotated[list[UUID], BeforeValidator(lambda raw: raw.split(",")), Field(max_length=500)]
 
 
 class _JobsQuery(BaseModel):
@@ -301,6 +311,14 @@ class _WaitsQuery(BaseModel):
     workflow: str | None = None
 
 
+class _UnfinishedStatsQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    group: str | None = None
+    since: AwareDatetime | None = None
+    rating_kind: str  # the evaluations to average
+
+
 class _StatsSummaryQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -313,6 +331,7 @@ class _StatsSummaryQuery(BaseModel):
 
 
 class _StatsQuery(_StatsSummaryQuery):
+    job_ids: _JobIds | None = None
     ended: bool | None = None
     sort: JobSort = JobSort.CREATED
     descending: bool = True
@@ -762,6 +781,14 @@ class _ApiHandlers:
         total = await self._count_jobs(params)
         return _json(StatsResponse(stats=rows, total=total, as_of=as_of))
 
+    async def get_unfinished_stats(self, request: Request) -> Response:
+        query = _validate_query(_UnfinishedStatsQuery, request)
+        as_of = datetime.now(UTC)
+        jobs = await run_in_threadpool(
+            self._supervisor.unfinished_stats, **dict(query), as_of=as_of
+        )
+        return _json(UnfinishedStatsResponse(jobs=jobs, as_of=as_of))
+
     async def get_stats_summary(self, request: Request) -> Response:
         query = _validate_query(_StatsSummaryQuery, request)
         return _json(await run_in_threadpool(self._supervisor.stats_summary, **dict(query)))
@@ -890,6 +917,7 @@ def create_app(
         Route("/api/groups", handlers.get_groups, methods=["GET"]),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/stats", handlers.get_stats, methods=["GET"]),
+        Route("/api/stats/unfinished", handlers.get_unfinished_stats, methods=["GET"]),
         Route("/api/stats/summary", handlers.get_stats_summary, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
         Mount("/", app=_RevalidatingStaticFiles(directory=_UI_DIR, html=True)),
