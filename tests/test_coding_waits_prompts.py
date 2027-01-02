@@ -776,12 +776,10 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     approved = behind_pr.update_current(readiness=review)
     assert not _ask(repo, approved).is_escalation
     changes = MergeGateDecision(decision="request_changes", reason="Fix this.")
-
-    def assert_blocked(card: waits.QuestionsWait) -> None:
-        assert card.is_escalation and card.badge == waits.WaitBadge(label="Blocked", tone="blocked")
-
-    assert_blocked(_ask(repo, approved, pr_comments=(make_comment(),)))
-    assert_blocked(_ask(repo, approved.update_current(verdict=changes)))
+    mixed = [
+        _ask(repo, approved, pr_comments=(make_comment(),)),
+        _ask(repo, approved.update_current(verdict=changes)),
+    ]
     for extra in (
         {"checks": (PrCheck(name="ci", status="failed"),)},
         {"checks": (PrCheck(name="ci", status="pending"),)},
@@ -791,9 +789,9 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         {"blockers": (*review.blockers, "Conflict")},
         {"reasons": (*review.reasons, "PR #43 mergeStateStatus is BLOCKED")},
     ):
-        assert_blocked(
-            _ask(repo, approved.update_current(readiness=review.model_copy(update=extra)))
-        )
+        mixed.append(_ask(repo, approved.update_current(readiness=review.model_copy(update=extra))))
+    for card in mixed:
+        assert card.is_escalation and card.badge == waits.WaitBadge(label="Blocked", tone="blocked")
 
     url = "https://example.test/ci"
     fail_chk = [

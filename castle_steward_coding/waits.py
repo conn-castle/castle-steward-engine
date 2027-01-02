@@ -619,8 +619,6 @@ def _blocked_pr_decision(
     readiness: github.PrReadiness,
     cause: models.RepairCause,
     open_req: Sequence[github.PrComment],
-    *,
-    review_only: bool,
 ) -> _PrDecisionSpec:
     bullets = _blocked_bullets(state, readiness, cause)
     if not bullets and not verdict_reason:
@@ -643,9 +641,7 @@ def _blocked_pr_decision(
             f"Then choose **{_RECHECK.label}**."
         )
     return _PrDecisionSpec(
-        badge=waits.WaitBadge(label="Review Required", tone="input")
-        if review_only
-        else waits.WaitBadge(label="Blocked", tone="blocked"),
+        badge=waits.WaitBadge(label="Blocked", tone="blocked"),
         prompt="How should the Engine proceed?",
         stats=_present(
             *_check_stats(readiness), _stat(len(open_req), "open comment", "blocked", plural=True)
@@ -779,8 +775,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     prior_approval = state.prior_merge_approval(readiness)
     verdict = state.effective_verdict()
     reason = state.gate_reason(verdict)
-    failed_admin = state.failed_admin_merge()
-    notice = md.bullets(failed_admin)
+    notice = md.bullets(state.failed_admin_merge())
     if state.blocked_since_failed_admin_merge():
         notice += "\n\nTo retry, choose **Admin merge** if offered."
     review_only = (
@@ -789,14 +784,12 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         and verdict is not None
         and verdict.decision == "merge"
         and not open_req
-        and not failed_admin
+        and not state.failed_admin_merge()
         and readiness.can_admin_merge
         and readiness.only_review_required
     )
     if cause is not None:
-        spec = _blocked_pr_decision(
-            state, reason, readiness, cause, open_req, review_only=review_only
-        )
+        spec = _blocked_pr_decision(state, reason, readiness, cause, open_req)
     else:
         assert verdict is not None
         if verdict.decision == "request_human_approval":
@@ -821,7 +814,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         alternate_diff=delta if full else None,
         context="\n\n".join(filter(None, (notice, spec.context, behind_text, conflict_note))),
         links=_pr_links(attempt),
-        badge=spec.badge,
+        badge=waits.WaitBadge(label="Review Required", tone="input") if review_only else spec.badge,
         subject=_pr_subject(readiness),
         stats=spec.stats,
         meta=_pr_meta(readiness) + _full_diff_meta(git.full_diff),
