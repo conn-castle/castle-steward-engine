@@ -224,10 +224,13 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
         summary="reopened on draining edge",
         blocking_findings=(Finding(id="muse-0123456-1", text="check bounds"),),
     )
+    approval = CodeReview(
+        revision=0, head_sha=rev1.head_sha, reviewer="atlas", approved=True, summary="Looks good"
+    )
     r2_state = state.model_copy(
         update={
             "revisions": (CodeRevision(base_sha="aaa", head_sha="b" * 40, review_rounds=2),),
-            "code_reviews": [rev0, rev1],
+            "code_reviews": [rev0, rev1, approval],
             "finding_responses": [
                 FindingResponse(finding_id="muse-0123456-1", disposition="fixed", reason="patched")
             ],
@@ -256,9 +259,15 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
         == ()
     )
     stuck = coding_waits.ask_code_review_stuck(r2_state)
+    labels = {o.id: o.label for o in stuck.questions[0].options}
+    assert (
+        labels[proceed_esc.action]
+        == "Apply my instructions and proceed without further local review"
+    )
     assert stuck.context and "Blocking findings by round: 1 → 1." in stuck.context
     assert "**Latest reviewer feedback**" in stuck.context
-    assert "`muse`: reopened on draining edge" in stuck.context
+    assert "- `atlas` approved" in stuck.context
+    assert "`muse` requested changes — reopened on draining edge" in stuck.context
     assert "reopened (previously marked fixed: patched)" in stuck.details[0].body
     assert "— fixed:" not in stuck.details[0].body
     retry_stuck = coding_waits.ask_code_review_stuck(

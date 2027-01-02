@@ -292,15 +292,6 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
     base_short, head_short = git_ops.short_sha(rev.base_sha), git_ops.short_sha(rev.head_sha)
     blocking = state.blocking_findings()
     latest_reviews = state.code_reviews_for(state.revision, rev.head_sha)
-    blocking_reviews = [r for r in latest_reviews if not r.approved]
-    unapproved = [r.reviewer for r in blocking_reviews]
-    approved = [r.reviewer for r in latest_reviews if r.approved]
-    reviewer_parts: list[str] = []
-    if unapproved:
-        reviewer_parts.append(", ".join(f"`{r}`" for r in unapproved))
-    if approved:
-        reviewer_parts.append(", ".join(f"`{r}`" for r in approved) + " approved")
-    reviewer_note = f" ({'; '.join(reviewer_parts)})" if reviewer_parts else ""
     remain_verb = "remains" if len(blocking) == 1 else "remain"
     round_counts = state.review_round_blocking_counts()
     trend_label = (
@@ -312,33 +303,36 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
         f" {trend_label}: {' → '.join(map(str, round_counts))}." if len(round_counts) > 1 else ""
     )
     summary = (
-        f"Local review reached its {max_rounds}-round limit. "
-        f"**{md.plural(len(blocking), 'blocking finding')} {remain_verb}**{reviewer_note}.{trend}"
+        f"**{md.plural(len(blocking), 'blocking finding')} {remain_verb}.**"
         if blocking
-        else (
-            f"Local review reached its {max_rounds}-round limit "
-            f"without full approval{reviewer_note}.{trend}"
-        )
+        else "**No blocking findings are listed, but approval is incomplete.**"
     )
-    feedback = (
-        "**Latest reviewer feedback**\n"
-        + md.bullets([f"`{r.reviewer}`: {r.summary}" for r in blocking_reviews])
-        if blocking_reviews
-        else None
-    )
-    context = "\n\n".join(filter(None, (summary, feedback)))
+    feedback = [
+        f"`{r.reviewer}` approved"
+        if r.approved
+        else f"`{r.reviewer}` requested changes — {r.summary}"
+        for r in latest_reviews
+    ]
+    context = summary + trend
+    if feedback:
+        context += "\n\n**Latest reviewer feedback**\n" + md.bullets(feedback)
     action = models.ReviewEscalationAction
     return waits.QuestionsWait(
         questions=_question(
-            "How should the Engine handle the remaining findings?",
-            _option(action.RETRY, "Retry code review", waits.NotePolicy.OPTIONAL),
-            _option(action.PROCEED, "Proceed with unresolved findings"),
+            f"Local code review paused at its {max_rounds}-round limit. What next?",
+            _option(
+                action.RETRY,
+                "Send back to the coder and review new commits "
+                f"(up to {md.plural(max_rounds, 'more round')})",
+                waits.NotePolicy.OPTIONAL,
+            ),
+            _option(action.PROCEED, "Proceed without further local review"),
             _option(
                 action.PROCEED_WITH_INSTRUCTIONS,
-                "Apply final instructions and proceed",
+                "Apply my instructions and proceed without further local review",
                 waits.NotePolicy.REQUIRED,
             ),
-            _option(action.ABORT, "Abort workflow"),
+            _option(action.ABORT, "Stop workflow"),
         ),
         context=context,
         badge=waits.WaitBadge(label="Blocked", tone="blocked"),
