@@ -28,6 +28,12 @@ stew-engine run <job_id>
 `stew-engine serve` runs jobs in the background and hosts the dashboard. `deploy/` has systemd and
 launchd service templates.
 
+Use `stew-engine wait <job_id> [job_id ...] [--timeout SECONDS]` to watch jobs with or without
+the daemon. It returns when any job is already or becomes `waiting`, `paused`, `failed`,
+`abandoned`, or `completed`. The optional timeout accepts positive fractional seconds.
+Both a match and a timeout exit 0 with JSON containing `timed_out`, `triggered_job_ids`
+(empty on timeout), and `statuses` (full `inspect` snapshots for all distinct jobs in argument order).
+
 Each target repository needs Agent Layer v1.14.3 or newer with:
 
 - User Config active, including `rules.md` and `rules-personal.md` at user scope. Project

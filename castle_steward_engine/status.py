@@ -179,6 +179,16 @@ class JobStatus(JobSummary):
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)
 
 
+class WaitResult(BaseModel):
+    """Current snapshots for all watched jobs, in argument order."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    timed_out: bool
+    triggered_job_ids: tuple[UUID, ...]
+    statuses: tuple[JobStatus, ...]
+
+
 class RunResult(JobStatus):
     """Job status returned by `Engine.run()`, including the workflow's checkpoint state."""
 
