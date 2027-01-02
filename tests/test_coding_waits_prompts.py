@@ -766,6 +766,35 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     base_sec = next(d for d in wb.details if d.label == "Base commits (3)")
     assert "Second base commit" in base_sec.body and "(no commit message)" in base_sec.body
 
+    gh.update(
+        mergeable="MERGEABLE",
+        mergeStateStatus="BLOCKED",
+        reviewDecision="REVIEW_REQUIRED",
+        viewerPermission="ADMIN",
+    )
+    review = pr_readiness(repo, head, 42)
+    approved = behind_pr.update_current(readiness=review)
+    assert not _ask(repo, approved).is_escalation
+    changes = MergeGateDecision(decision="request_changes", reason="Fix this.")
+
+    def assert_blocked(card: waits.QuestionsWait) -> None:
+        assert card.is_escalation and card.badge == waits.WaitBadge(label="Blocked", tone="blocked")
+
+    assert_blocked(_ask(repo, approved, pr_comments=(make_comment(),)))
+    assert_blocked(_ask(repo, approved.update_current(verdict=changes)))
+    for extra in (
+        {"checks": (PrCheck(name="ci", status="failed"),)},
+        {"checks": (PrCheck(name="ci", status="pending"),)},
+        {"merge_state": "DIRTY"},
+        {"pending": True},
+        {"can_admin_merge": False},
+        {"blockers": (*review.blockers, "Conflict")},
+        {"reasons": (*review.reasons, "PR #43 mergeStateStatus is BLOCKED")},
+    ):
+        assert_blocked(
+            _ask(repo, approved.update_current(readiness=review.model_copy(update=extra)))
+        )
+
     url = "https://example.test/ci"
     fail_chk = [
         {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": url},

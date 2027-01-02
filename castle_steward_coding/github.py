@@ -41,6 +41,7 @@ _IDLE_PENDING_STATUS_SECONDS = 60.0
 # this message, with no HTTP status or distinct error code.
 _MERGE_IN_PROGRESS_MESSAGE = "Merge already in progress"
 _REVIEW_REQUIRED = "Review approval required"
+_MERGE_STATUS = "PR #{} mergeStateStatus is {}"
 
 
 class BranchUpdateRejected(GitHubError):
@@ -127,6 +128,19 @@ class PrReadiness(BaseModel):
     @property
     def eligible(self) -> bool:
         return self.ready or self.needs_update
+
+    @property
+    def only_review_required(self) -> bool:
+        """GitHub reports no obstacle beyond review approval and its BLOCKED status."""
+        allowed = {_REVIEW_REQUIRED, _MERGE_STATUS.format(self.pr_number, "BLOCKED")}
+        return (
+            self.merge_state == "BLOCKED"
+            and _REVIEW_REQUIRED in self.blockers
+            and allowed.issuperset(self.blockers)
+            and allowed.issuperset(self.reasons)
+            and not self.pending
+            and all(c.status == "passed" for c in self.checks if c.required)
+        )
 
     def keep_review_requirement(self, earlier: PrReadiness) -> PrReadiness:
         """List a requirement GitHub reported in `earlier` but omits here without clearing it."""
@@ -653,9 +667,9 @@ def _collect_check_and_merge_blockers(
         # Pending or registering checks already explain UNSTABLE/BLOCKED/UNKNOWN.
         return
     elif merge_state == "UNKNOWN":
-        pending_reasons.append(f"PR #{pr.number} mergeStateStatus is {merge_state}")
+        pending_reasons.append(_MERGE_STATUS.format(pr.number, merge_state))
     elif merge_state not in ("CLEAN", "HAS_HOOKS", "BEHIND"):
-        msg = f"PR #{pr.number} mergeStateStatus is {merge_state or 'MISSING'}"
+        msg = _MERGE_STATUS.format(pr.number, merge_state or "MISSING")
         failures.append(msg)
         # Keep real branch-protection/merge blockers (like BLOCKED or DIRTY) visible,
         # while omitting redundant UNSTABLE when a failed check already explains it.
