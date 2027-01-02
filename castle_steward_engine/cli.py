@@ -1,7 +1,7 @@
 """Thin CLI: `stew-engine [--state-dir PATH] <subcommand>`.
 
 Subcommands:
-- `workflows`, `start`, `run`, `inspect`, `events`, `reply`, `pause`, `resume`, `abandon`,
+- `workflows`, `start`, `run`, `inspect`, `wait`, `events`, `reply`, `pause`, `resume`, `abandon`,
   `jobs`, `check`, `serve`, `mcp`, `version`, `install-launcher`, `update`, `rollback`.
 
 I/O & exit-code contract:
@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -29,7 +31,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
 from castle_steward_engine.sdk.workflow import load_workflows
-from castle_steward_engine.status import CheckResult, Phase
+from castle_steward_engine.status import WAIT_PHASES, CheckResult, Phase, WaitResult
 
 if TYPE_CHECKING:
     from castle_steward_engine.engine import Engine
@@ -113,6 +115,12 @@ def _add_job_commands(subparsers: Any) -> None:
         "--waits",
         action="store_true",
         help="Print only pending waits as a JSON array",
+    )
+
+    wait_parser = subparsers.add_parser("wait", help="Wait for any job to need attention or stop")
+    wait_parser.add_argument("job_id", nargs="+", help="Job UUID")
+    wait_parser.add_argument(
+        "--timeout", type=float, metavar="SECONDS", help="Positive seconds (default: unlimited)"
     )
 
     events_parser = subparsers.add_parser("events", help="Read append-only run events for a job")
@@ -320,6 +328,26 @@ def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
     )
 
 
+def _wait(engine: Engine, job_ids: Sequence[UUID], timeout: float | None) -> WaitResult:
+    if timeout is not None and not 0 < timeout < math.inf:
+        raise ValueError("--timeout must be a finite positive number of seconds")
+    deadline = math.inf if timeout is None else monotonic() + timeout
+    # Inspect every ID up front, even if an earlier job already matches.
+    first = True
+    while True:
+        timed_out = not first and monotonic() >= deadline
+        if first or timed_out or engine.has_resting_job(job_ids):
+            statuses = tuple(engine.inspect(job_id) for job_id in job_ids)
+            if timed_out:
+                return WaitResult(timed_out=True, triggered_job_ids=(), statuses=statuses)
+            triggered = tuple(s.job_id for s in statuses if s.phase in WAIT_PHASES)
+            if triggered:
+                return WaitResult(timed_out=False, triggered_job_ids=triggered, statuses=statuses)
+        first = False
+        if (remaining := deadline - monotonic()) > 0:
+            sleep(min(0.25, remaining))
+
+
 def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[str, int]:
     if args.command == "start":
         raw_input = _load_json_arg(args.input_json, args.input_file)
@@ -347,11 +375,18 @@ def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[
     if args.command in ("pause", "abandon"):
         method = getattr(engine, args.command)
         return method(UUID(args.job_id)).model_dump_json(indent=2), 0
+    return _dispatch_read_command(engine, args)
+
+
+def _dispatch_read_command(engine: Engine, args: argparse.Namespace) -> tuple[str, int]:
     if args.command == "inspect":
         status = engine.inspect(UUID(args.job_id))
         if args.waits:
             return json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2), 0
         return status.model_dump_json(indent=2), 0
+    if args.command == "wait":
+        job_ids = [UUID(value) for value in args.job_id]
+        return _wait(engine, job_ids, args.timeout).model_dump_json(indent=2), 0
     if args.command == "events":
         events = engine.events(UUID(args.job_id), after_seq=args.after_seq, limit=args.limit)
         return json.dumps([event.model_dump(mode="json") for event in events], indent=2), 0
@@ -474,6 +509,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         output, exit_code = _run_command(args)
         print(output)
         return exit_code
+    except KeyboardInterrupt:
+        if args.command == "wait":
+            return 130
+        raise
     except Exception as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
         return 1

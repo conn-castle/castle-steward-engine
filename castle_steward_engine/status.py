@@ -31,6 +31,9 @@ class Phase(StrEnum):
     COMPLETED = "completed"
 
 
+WAIT_PHASES = (Phase.WAITING, Phase.PAUSED, Phase.FAILED, Phase.ABANDONED, Phase.COMPLETED)
+
+
 class JobSort(StrEnum):
     """What a job list is ordered by. Jobs without a value come last in either direction."""
 
@@ -177,6 +180,16 @@ class JobStatus(JobSummary):
     next_nodes: list[str] = Field(default_factory=list)
     pending_waits: list[PendingWait] = Field(default_factory=list)
     active_turns: list[ActiveTurnInfo] = Field(default_factory=list)
+
+
+class WaitResult(BaseModel):
+    """Current snapshots for all watched jobs, in argument order."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    timed_out: bool
+    triggered_job_ids: tuple[UUID, ...]
+    statuses: tuple[JobStatus, ...]
 
 
 class RunResult(JobStatus):

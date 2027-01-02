@@ -225,6 +225,7 @@ class Engine:
     ) -> None:
         self.store = Store(state_dir, create=create)
         self.list_jobs = self.store.list_jobs
+        self.has_resting_job = self.store.has_resting_job
         self.agent_layer: AgentLayerClient = agent_layer or AgentLayer()
         self.default_workdir = default_workdir.resolve() if default_workdir is not None else None
         self._installed_version = installed_version
