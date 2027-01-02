@@ -31,6 +31,9 @@ class Phase(StrEnum):
     COMPLETED = "completed"
 
 
+WAIT_PHASES = (Phase.WAITING, Phase.PAUSED, Phase.FAILED, Phase.ABANDONED, Phase.COMPLETED)
+
+
 class JobSort(StrEnum):
     """What a job list is ordered by. Jobs without a value come last in either direction."""
 

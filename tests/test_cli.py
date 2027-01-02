@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -88,6 +89,9 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
 
     assert main(["inspect", explicit_id]) == 0
     assert json.loads(capsys.readouterr().out)["phase"] == "queued"
+    with patch("castle_steward_engine.cli.sleep", side_effect=KeyboardInterrupt):
+        assert main(["wait", explicit_id]) == 130
+    assert capsys.readouterr() == ("", "")
     assert main(["wait", explicit_id, "--timeout", "0.01"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["timed_out"] and result["triggered_job_ids"] == []
@@ -112,6 +116,9 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     assert json.loads(capsys.readouterr().out)["phase"] == "paused"
     assert main(["wait", explicit_id]) == 0
     assert json.loads(capsys.readouterr().out)["triggered_job_ids"] == [explicit_id]
+    for value in ("0", "-1", "nan", "inf", "1e309"):
+        assert main(["wait", explicit_id, "--timeout", value]) == 1
+        assert json.loads(capsys.readouterr().err)["error"] == "ValueError"
     assert main(["resume", explicit_id]) == 0
     assert json.loads(capsys.readouterr().out)["phase"] == "queued"
     assert main(["abandon", explicit_id]) == 0
@@ -473,16 +480,16 @@ def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
     assert (call.handle, call.invocation_id, call.is_continue) == ("h-fresh", "inv-fresh", False)
 
 
-@pytest.mark.parametrize("phase", ["waiting", "completed", "failed"])
-def test_wait_for_first_job(
-    phase: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.parametrize("phase", ["waiting", "completed", "failed", "late"])
+def test_wait_for_first_job(phase: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     with Engine(state_dir=tmp_path) as engine:
         store = engine.store
         other, job = add_job(store), add_job(store)
 
         def finish(seconds: float) -> None:
             assert 0 < seconds < 1
+            if phase == "late":
+                clock.return_value = 2
             if phase == "waiting":
                 wait = QuestionsWait(questions=(Question(prompt="Ready?"),))
                 store.record_wait(
@@ -493,10 +500,21 @@ def test_wait_for_first_job(
             else:
                 store.mark_ended(job)
 
-        monkeypatch.setattr("castle_steward_engine.cli.sleep", finish)
-        with store.job_lock(other):
-            for _ in range(2):  # First wait observes the transition, second returns immediately.
-                assert main(["--state-dir", str(tmp_path), "wait", str(other), str(job)]) == 0
-                result = json.loads(capsys.readouterr().out)
-                assert not result["timed_out"] and result["triggered_job_ids"] == [str(job)]
-                assert [s["phase"] for s in result["statuses"]] == ["running", phase]
+        with (
+            store.job_lock(other),
+            patch("castle_steward_engine.cli.monotonic", return_value=0) as clock,
+            patch("castle_steward_engine.cli.sleep", side_effect=finish) as sleep,
+        ):
+            args = ["--state-dir", str(tmp_path), "wait", str(other), str(job)]
+            assert main([*args, "--timeout", "1"]) == 0
+            result = json.loads(capsys.readouterr().out)
+            late = phase == "late"
+            assert result["timed_out"] == late
+            assert result["triggered_job_ids"] == ([] if late else [str(job)])
+            assert [s["phase"] for s in result["statuses"]] == [
+                "running",
+                "completed" if late else phase,
+            ]
+            assert main(args) == 0
+            assert json.loads(capsys.readouterr().out)["triggered_job_ids"] == [str(job)]
+            sleep.assert_called_once()

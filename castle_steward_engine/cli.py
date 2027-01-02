@@ -31,7 +31,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from castle_steward_engine.agent_layer import DEFAULT_AGENT_LAYER_EXECUTABLE
 from castle_steward_engine.sdk.workflow import load_workflows
-from castle_steward_engine.status import CheckResult, Phase, WaitResult
+from castle_steward_engine.status import WAIT_PHASES, CheckResult, Phase, WaitResult
 
 if TYPE_CHECKING:
     from castle_steward_engine.engine import Engine
@@ -328,21 +328,24 @@ def _run_install_command(args: argparse.Namespace) -> tuple[str, int] | None:
     )
 
 
-_ACTIVE_PHASES = {Phase.QUEUED, Phase.RUNNING, Phase.PAUSING, Phase.ABANDONING}
-
-
 def _wait(engine: Engine, job_ids: Sequence[UUID], timeout: float | None) -> WaitResult:
-    if timeout is not None and not timeout > 0:
-        raise ValueError("--timeout must be a positive number of seconds")
+    if timeout is not None and not 0 < timeout < math.inf:
+        raise ValueError("--timeout must be a finite positive number of seconds")
     deadline = math.inf if timeout is None else monotonic() + timeout
+    # Inspect every ID up front, even if an earlier job already matches.
+    first = True
     while True:
-        statuses = tuple(engine.inspect(job_id) for job_id in job_ids)
-        triggered = tuple(s.job_id for s in statuses if s.phase not in _ACTIVE_PHASES)
-        if triggered or monotonic() >= deadline:
-            return WaitResult(
-                timed_out=not triggered, triggered_job_ids=triggered, statuses=statuses
-            )
-        sleep(max(0, min(0.25, deadline - monotonic())))
+        timed_out = not first and monotonic() >= deadline
+        if first or timed_out or engine.has_resting_job(job_ids):
+            statuses = tuple(engine.inspect(job_id) for job_id in job_ids)
+            if timed_out:
+                return WaitResult(timed_out=True, triggered_job_ids=(), statuses=statuses)
+            triggered = tuple(s.job_id for s in statuses if s.phase in WAIT_PHASES)
+            if triggered:
+                return WaitResult(timed_out=False, triggered_job_ids=triggered, statuses=statuses)
+        first = False
+        if (remaining := deadline - monotonic()) > 0:
+            sleep(min(0.25, remaining))
 
 
 def _dispatch_engine_command(engine: Engine, args: argparse.Namespace) -> tuple[str, int]:

@@ -71,6 +71,7 @@ from castle_steward_engine.sdk.providers import AgentSpec, SandboxMode, validate
 from castle_steward_engine.sdk.waits import Wait, WaitReply, parse_wait
 from castle_steward_engine.stats import EvaluationAverage, PhaseStats, StatsSummary
 from castle_steward_engine.status import (
+    WAIT_PHASES,
     CheckpointSummary,
     DesiredState,
     EvaluationStats,
@@ -853,7 +854,7 @@ class Store:
             )
 
     @staticmethod
-    def _phase_candidates(phase: Phase) -> tuple[ColumnElement[bool], ...]:
+    def _phase_candidates() -> dict[Phase, tuple[ColumnElement[bool], ...]]:
         """Filter persisted state in SQL. Only the runner lock remains to be checked."""
         ended = col(JobRecord.ended_at).is_not(None)
         abandoned = col(JobRecord.desired_state) == DesiredState.ABANDONED
@@ -878,7 +879,19 @@ class Store:
             Phase.PAUSED: (~ended, paused, ~failed),
             Phase.WAITING: (~ended, active, ~failed, waiting),
             Phase.QUEUED: (~ended, active, ~failed, ~waiting),
-        }[phase]
+        }
+
+    def has_resting_job(self, job_ids: Sequence[UUID]) -> bool:
+        """Only probe runner locks when persisted state could end a wait."""
+        filters = self._phase_candidates()
+        candidates = or_(*(and_(*filters[phase]) for phase in WAIT_PHASES))
+        stmt = select(JobRecord.job_id, JobRecord.ended_at).where(candidates)
+        with self._read_session() as session:
+            for batch in batched(job_ids, _SQLITE_IN_BATCH, strict=False):
+                rows = session.exec(stmt.where(col(JobRecord.job_id).in_(batch)))
+                if any(ended is not None or not self.is_running(job_id) for job_id, ended in rows):
+                    return True
+        return False
 
     def _job_page(
         self,
@@ -891,7 +904,7 @@ class Store:
         if offset > _SQLITE_MAX_INT:
             return []
         if phase is not None:
-            stmt = stmt.where(*self._phase_candidates(phase))
+            stmt = stmt.where(*self._phase_candidates()[phase])
         if phase is not None and phase not in _EXACT_SQL_PHASES:
             # Locks can change the phase, so count only matches toward the requested page.
             running = phase in (Phase.RUNNING, Phase.PAUSING)
