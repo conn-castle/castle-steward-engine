@@ -542,7 +542,7 @@ def _blocked_bullets(
     failed_names = [c.name for c in readiness.checks if c.status == "failed" and c.required]
     if failed_names:
         suffix = (
-            f" after {md.plural(state.pr_fix_rounds, 'automated repair attempt')}"
+            f" after {md.plural(state.pr_fix_rounds, 'repair round')}"
             if state.pr_fix_rounds > 0
             else ""
         )
@@ -797,6 +797,11 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         else:
             spec = _ready_pr_decision(readiness, reason, git, prior_approval)
     behind_text, behind_detail = _behind_base_info(readiness, git)
+    reviews = sum(a.verdict is not None for a in pr.attempts)
+    history = _present(
+        md.plural(reviews, "PR review") if reviews > 1 or state.pr_fix_rounds else None,
+        md.plural(state.pr_fix_rounds, "repair round") if state.pr_fix_rounds else None,
+    )
 
     return waits.QuestionsWait(
         questions=_question(spec.prompt, *spec.options),
@@ -807,7 +812,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         badge=spec.badge,
         subject=_pr_subject(readiness),
         stats=spec.stats,
-        meta=_pr_meta(readiness) + _full_diff_meta(git.full_diff),
+        meta=history + _pr_meta(readiness) + _full_diff_meta(git.full_diff),
         details=_present(
             _findings_section(
                 "Fixed",
@@ -852,10 +857,6 @@ def on_pr_decision(state: ShipStateBase, reply: waits.QuestionsReply) -> ShipSta
             )
         ]
     }
-    if action is models.PrDecisionAction.FIX:
-        update["retries"] = models.validated_replace(
-            state.retries, auto_resolutions=0, readiness_checks=0
-        )
-    elif action is not models.PrDecisionAction.STOP:
+    if action is not models.PrDecisionAction.STOP:
         update["retries"] = models.validated_replace(state.retries, readiness_checks=0)
     return update

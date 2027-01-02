@@ -1139,16 +1139,12 @@ def test_wait_builders_use_fetched_git_data_and_human_fix_keeps_auto_budget(tmp_
     assert decision.context and "Main commit" in decision.context
     assert "Full diff: 2 files (+10/-3)" in decision.meta
 
-    exhausted = state.model_copy(
-        update={"retries": state.retries.model_copy(update={"auto_resolutions": 2})}
-    )
-    assert not exhausted.can_auto_resolve()
     fix = waits.QuestionsReply(answers=(waits.Answer(choice="fix", text="tighten"),))
-    update = coding_waits.on_pr_decision(exhausted, fix)
-    assert (
-        update["retries"].auto_resolutions == 0
-        and exhausted.model_copy(update=update).can_auto_resolve()
-    )
+    for used in (1, 2):
+        retries = state.retries.model_copy(update={"auto_resolutions": used, "readiness_checks": 1})
+        update = coding_waits.on_pr_decision(state.model_copy(update={"retries": retries}), fix)
+        assert update["retries"].auto_resolutions == used
+        assert update["retries"].readiness_checks == 0
 
     for bad_url in (None, "", "ftp://example.test", "https://", "http://bad host"):
         assert markdown.http_link(bad_url, "PR #1") is None
