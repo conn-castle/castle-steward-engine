@@ -80,14 +80,19 @@ function clearTransientRefreshError(prev: string | null): string | null {
     : prev;
 }
 
+/** The device a job link is for. Links to this device's own jobs do not name it. */
+const linkedDevice = (devices: DeviceInfo[], deviceId: string | null) =>
+  devices.find((d) => (deviceId ? d.id === deviceId : d.isLocal));
+
+/** Find an open job. Ended jobs are not listed, so only the linked device's own list can rule. */
 function findJobInDevices(
   devices: DeviceInfo[],
   jobId: string,
-  preferredDeviceId: string | null,
+  deviceId: string | null,
 ): DeviceInfo | undefined {
   const hasJob = (dev: DeviceInfo) => dev.jobs.some((j) => j.job_id === jobId);
-  const preferred = devices.find((d) => d.id === preferredDeviceId);
-  return preferred && hasJob(preferred) ? preferred : devices.find(hasJob);
+  const linked = linkedDevice(devices, deviceId);
+  return linked ? [linked].find(hasJob) : devices.find(hasJob);
 }
 
 function invalidUuidNotFound(jobId: string, deviceId: string | null): NotFoundState {
@@ -123,6 +128,8 @@ export function useJobSelection({
   const [submittingWait, setSubmittingWait] = useState(false);
 
   const selectionRef = useRef<SelectionState>(INITIAL_SELECTION);
+  const historyJobsRef = useRef(historyJobs);
+  historyJobsRef.current = historyJobs;
   const asyncRef = useRef({
     disposed: false,
     detailLoadSeq: 0,
@@ -151,6 +158,15 @@ export function useJobSelection({
     asyncRef.current.unlistedInFlight = null;
   };
 
+  const loadEvents = async (dev: DeviceInfo, jobId: string) => {
+    const { events, truncated } = await fetchAllJobEvents(dev.baseUrl, jobId);
+    if (asyncRef.current.disposed || !isSelected(dev.id, jobId)) return;
+    patch({
+      events: mergeEvents(selectionRef.current.events, events, jobId),
+      eventsTruncated: truncated,
+    });
+  };
+
   const loadRelated = async (dev: DeviceInfo, jobId: string) => {
     const fetched = await fetchAllJobs(dev.baseUrl, { related_to: jobId });
     if (asyncRef.current.disposed || !isSelected(dev.id, jobId)) return;
@@ -172,17 +188,12 @@ export function useJobSelection({
       return;
     }
     try {
-      const [, evRes] = await Promise.all([
+      // Each shows its own result, so one that fails does not hide the others.
+      await Promise.all([
         devices.refreshJob(dev.id, jobId),
-        reloadEvents ? fetchAllJobEvents(dev.baseUrl, jobId) : null,
+        reloadEvents ? loadEvents(dev, jobId) : null,
         loadRelated(dev, jobId),
       ]);
-      if (evRes && !asyncRef.current.disposed && isSelected(dev.id, jobId)) {
-        patch({
-          events: mergeEvents(selectionRef.current.events, evRes.events, jobId),
-          eventsTruncated: evRes.truncated,
-        });
-      }
     } catch (err) {
       if (
         !asyncRef.current.disposed &&
@@ -238,14 +249,9 @@ export function useJobSelection({
     const controller = new AbortController();
     asyncRef.current.unlistedInFlight = { key: lookupKey, controller };
     const allDevices = devices.getDevices();
-    const preferred = hash.deviceId ? allDevices.find((d) => d.id === hash.deviceId) : null;
-    const candidates = preferred
-      ? [preferred, ...allDevices.filter((d) => d.id !== preferred.id)]
-      : allDevices;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-    // An ended job is usually unlisted. Open the first match without waiting for slow peers.
     const failed: string[] = [];
-    const lookups = candidates.map(async (dev) => {
+    const lookups = allDevices.map(async (dev) => {
       try {
         await fetchJobDetail(dev.baseUrl, hash.jobId, signal);
         return dev;
@@ -254,7 +260,11 @@ export function useJobSelection({
         throw error;
       }
     });
-    const hit = await Promise.any(lookups).catch(() => null);
+    // Copied state can put a job on several devices. Open it on the one the link is for, or else on
+    // the first to answer, without waiting for slow peers.
+    const anyHit = Promise.any(lookups).catch(() => null);
+    const linked = linkedDevice(allDevices, hash.deviceId);
+    const hit = await (linked ? lookups[allDevices.indexOf(linked)].catch(() => anyHit) : anyHit);
     controller.abort();
     if (asyncRef.current.unlistedInFlight?.controller === controller) {
       asyncRef.current.unlistedInFlight = null;
@@ -266,7 +276,7 @@ export function useJobSelection({
     }
     if (!shouldReport()) return false;
     showNotFound(
-      failed.length < candidates.length
+      failed.length < allDevices.length
         ? {
             ...hash,
             heading: "Job not found",
@@ -320,7 +330,7 @@ export function useJobSelection({
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
-    let visible = historyJobs ?? openJobs(viewRef.current);
+    let visible = historyJobsRef.current ?? openJobs(viewRef.current);
     if (allLoaded && !asyncRef.current.bootFallbackDone) {
       asyncRef.current.bootFallbackDone = true;
       if (visible.length === 0 && viewRef.current.scope === "attention") {

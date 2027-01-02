@@ -35,6 +35,8 @@ from castle_steward_engine import NonBlankStr
 Disposition = Literal["fixed", "deferred", "disagreed"]
 MergeGateOutcome = Literal["merge", "request_human_approval", "request_changes", "escalate"]
 _BRANCH_NAME_PATTERN = r"^[a-z][a-z0-9]*/[a-z0-9]+(?:-[a-z0-9]+)*$"
+TITLE_LIMIT = 80
+JobTitle = Annotated[NonBlankStr, StringConstraints(max_length=TITLE_LIMIT, pattern=r"^[^\r\n]+$")]
 BranchName = Annotated[
     str,
     StringConstraints(
@@ -53,6 +55,16 @@ BaseBranch = Annotated[
 
 
 STRICT_CONTEXT_CONFIG = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+def short_title(text: str) -> str | None:
+    """Take the first line of a validated task or planned change title."""
+    title = next((line.strip() for line in text.splitlines() if line.strip()), None)
+    if title is None:
+        return None
+    if len(title) > TITLE_LIMIT:
+        return title[: TITLE_LIMIT - 1].rstrip() + "…"
+    return title
 
 
 class _OpenFindingIdsContext(BaseModel):
@@ -127,6 +139,12 @@ class TaskAssessment(BaseModel):
             self.branch_name, _validate_ctx(info, _BaseBranchContext).base_branch
         )
         return self
+
+
+class CoordinateAssessment(TaskAssessment):
+    """Submit the task's difficulty classification, branch name and job title."""
+
+    title: JobTitle = Field(description="Short, human-readable task summary in about 5-10 words.")
 
 
 class TaskCheck(BaseModel):

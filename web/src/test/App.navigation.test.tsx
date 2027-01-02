@@ -227,7 +227,7 @@ describe("App navigation and job selection", () => {
     });
     render(<App />);
     await waitFor(() => expect(titles()).toHaveLength(2));
-    for (const [text, count] of [["WEB login", 1], ["web missing", 0], ["55555555-5555", 1], [" ", 2]] as const) {
+    for (const [text, count] of [["WEB login", 1], ["web missing", 0], ["55555555-5555", 1], [" ", 2], ["---", 0]] as const) {
       fireEvent.change(list().getByRole("searchbox"), { target: { value: text } });
       expect(titles(), text).toHaveLength(count);
     }
@@ -309,6 +309,54 @@ describe("App navigation and job selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to dashboard" }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "Fix header" })).toBeTruthy());
     expect(screen.getByText("feat-header")).toBeTruthy();
+  });
+
+  it("opens a linked job on its own device, and shows its timeline when related jobs fail", async () => {
+    const copy = ended(1, "Local copy");
+    const linked = { ...copy, title: "Peer original" };
+    const { hold } = mockDashboard({
+      devices: [peer], jobs: [copy], peerJobs: [linked],
+      respond(url) {
+        if (url.includes("related_to=")) return jsonResponse({ message: "related busy" }, 500);
+        if (url.includes(`${copy.job_id}/events`)) {
+          const warning = { type: "job_warning", seq: 1, ts: copy.updated_at, job_id: copy.job_id, code: "x", message: "Disk is nearly full" };
+          return jsonResponse({ events: [warning] });
+        }
+      },
+    });
+    const release = hold(`GET ${peer.url}/api/jobs/${copy.job_id}`);
+    location.hash = `#device=rem&job=${copy.job_id}`;
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /History/ }).textContent).toContain("2"));
+    expect(screen.queryByRole("heading", { name: "Local copy" })).toBeNull();
+    await release(linked);
+    await screen.findByRole("heading", { name: "Peer original" });
+    await screen.findByText(/related busy/);
+    expect(screen.getAllByText(/Disk is nearly full/).length).toBeGreaterThan(0);
+  });
+
+  it("lists a peer's history once a retry succeeds, and opens no history job after leaving it", async () => {
+    let failures = 1;
+    const mine = ended(1, "Mine");
+    const { instances, hold } = mockDashboard({
+      devices: [peer], jobs: [mine], peerJobs: [ended(2, "Peer job")],
+      respond(url) {
+        if (url.startsWith(`${peer.url}/api/jobs?ended=false`) && failures-- > 0) return jsonResponse({ message: "busy" }, 500);
+      },
+    });
+    render(<App />);
+    await waitFor(() => expect(titles()).toEqual(["Mine"]));
+    act(() => instances[1].emit(...event("job_completed", mine)));
+    await waitFor(() => expect(titles()).toEqual(["Mine", "Peer job"]));
+
+    await screen.findByRole("heading", { name: "Mine" });
+    const release = hold(`GET /api/jobs/${mine.job_id}`);
+    instances[0].emit("ready");
+    await waitFor(() => expect(() => hold(`GET /api/jobs/${mine.job_id}`)).not.toThrow());
+    fireEvent.click(screen.getByRole("button", { name: /Needs Attention/ }));
+    await release(mine);
+    await act(async () => {});
+    expect(location.hash).toBe("");
   });
 
   it("shows Job not found when the last device loads during the lookup", async () => {

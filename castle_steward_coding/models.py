@@ -38,6 +38,7 @@ from castle_steward_coding.tools import (
     Disposition,
     FindingResponse,
     HumanFollowUpTriage,
+    JobTitle,
     MergeGateDecision,
     TaskAssessment,
 )
@@ -79,6 +80,7 @@ class _CheckoutInput(BaseModel):
     model_config = _STATE_MODEL_CONFIG
 
     checkout: Path
+    title: JobTitle | None = None
 
     @field_validator("checkout")
     @classmethod

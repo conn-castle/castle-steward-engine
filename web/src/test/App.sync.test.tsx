@@ -98,6 +98,11 @@ describe("App live updates", () => {
     await screen.findByRole("heading", { name: "Job A" });
     expect(screen.queryByText(/Filtered to step:/)).toBeNull();
 
+    set(a, { ...waiting, title: "Fix login timeout" });
+    emit("job_title_changed", a);
+    await screen.findByRole("heading", { name: "Fix login timeout" });
+    expect(row("Fix login timeout")).toBeTruthy();
+
     // A control action applies the returned status without refetching.
     fetched.length = 0;
     fireEvent.click(screen.getByRole("button", { name: "Pause" }));

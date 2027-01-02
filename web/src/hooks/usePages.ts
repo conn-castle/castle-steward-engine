@@ -121,7 +121,11 @@ export function usePages<T>({
     if (scopeKey === null) return;
     const controller = new AbortController();
     const start = continuations.current[page - 1];
-    const active = start?.sources ?? sources.map((source) => ({ ...source, offset: 0, asOf: null }));
+    // A source with no rows left is not asked again, so it cannot fail a page it has no part in.
+    const done = start?.sources.filter((s) => s.offset >= s.total) ?? [];
+    const active = start
+      ? start.sources.filter((s) => s.offset < s.total)
+      : sources.map((source) => ({ ...source, offset: 0, asOf: null }));
     void Promise.allSettled(
       active.map(({ fetchPage, offset, asOf }) =>
         fetchPage({ offset, asOf, limit: PAGE_SIZE, signal: controller.signal }),
@@ -129,20 +133,21 @@ export function usePages<T>({
     ).then((results) => {
       if (controller.signal.aborted) return;
       const errors = [...(start?.errors ?? []), ...loadErrors(results, active)];
-      const next: PageStart<T>["sources"] = [];
-      const candidates = results.flatMap((result, i) => {
+      const queues = results.flatMap((result, i) => {
         if (result.status === "rejected") return [];
         const { total, asOf, rows } = result.value;
-        const source = { ...active[i], total, asOf };
-        next.push(source);
-        return rows.map((row) => ({ row, source }));
+        return [{ source: { ...active[i], total, asOf }, rows: [...rows] }];
       });
-      // Stable sort preserves server order on ties. Only advance past rows we actually show.
-      candidates.sort((a, b) => compare(a.row, b.row));
-      const rows = candidates.slice(0, PAGE_SIZE).map(({ row, source }) => {
-        source.offset++;
-        return { ...row, _device: source.device };
-      });
+      // Keep each source's own order, so the rows it has left are exactly those after its offset.
+      const rows: DeviceRow<T>[] = [];
+      while (rows.length < PAGE_SIZE) {
+        const ready = queues.filter((q) => q.rows.length > 0);
+        if (ready.length === 0) break;
+        const first = ready.reduce((a, b) => (compare(b.rows[0], a.rows[0]) < 0 ? b : a));
+        rows.push({ ...first.rows.shift()!, _device: first.source.device });
+        first.source.offset++;
+      }
+      const next = [...done, ...queues.map((q) => q.source)];
       continuations.current.length = page;
       continuations.current.push({ sources: next, errors });
       setLoaded({

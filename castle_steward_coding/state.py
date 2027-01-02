@@ -48,6 +48,7 @@ from castle_steward_coding.models import (
 )
 from castle_steward_coding.routing import AssignedReviewer, Assignment, _AssignmentBase
 from castle_steward_coding.tools import (
+    CoordinateAssessment,
     Disposition,
     FindingResponse,
     MergeGateDecision,
@@ -217,7 +218,7 @@ class CodeStateBase(WorkflowState, _CodeReviewChannels):
     """Shared coordination and local code-review channels for code-stage workflows."""
 
     input: _TaskInput
-    coordination: TaskAssessment | None = None  # Difficulty, rationale, and branch name
+    coordination: CoordinateAssessment | TaskAssessment | None = None
     task_check: TaskCheck | None = None  # Pre-implementation check (high difficulty only)
     human_decisions: NonBlankStr | None = None  # Rendered answered waits snapshot
 

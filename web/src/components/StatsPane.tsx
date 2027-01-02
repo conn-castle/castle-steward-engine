@@ -1,4 +1,4 @@
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CodingWorkflowStats,
   fetchStats,
@@ -151,6 +151,24 @@ function CodingCells({ coding }: { coding: CodingWorkflowStats | null }) {
   );
 }
 
+function jobLink(
+  deviceId: string,
+  jobId: string,
+  title: string,
+  onSelectJob: (deviceId: string, jobId: string) => void,
+) {
+  return {
+    href: jobHash(deviceId, jobId),
+    title,
+    onClick(e: MouseEvent<HTMLAnchorElement>) {
+      e.stopPropagation();
+      if (!isPlainLeftClick(e)) return;
+      e.preventDefault();
+      onSelectJob(deviceId, jobId);
+    },
+  };
+}
+
 /** Memoized because the dashboard renders on every live event, and these rows are expensive. */
 const StatsTable = memo(function StatsTable({
   rows,
@@ -222,14 +240,7 @@ const StatsTable = memo(function StatsTable({
               <td className="stat-job">
                 <a
                   className="stat-title"
-                  href={jobHash(deviceId, job.job_id)}
-                  title={jobTitle(job)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!isPlainLeftClick(e)) return;
-                    e.preventDefault();
-                    onSelectJob(deviceId, job.job_id);
-                  }}
+                  {...jobLink(deviceId, job.job_id, jobTitle(job), onSelectJob)}
                 >
                   <span>{jobTitle(job)}</span>
                 </a>
@@ -238,6 +249,24 @@ const StatsTable = memo(function StatsTable({
                   <span>{shortId(job.job_id)}</span>
                   {showGroup && <span>{job.group}</span>}
                   {coding && <PrLink coding={coding} />}
+                  {job.is_triage_follow_up && job.parent_job_id && (
+                    <a
+                      className="stat-triage"
+                      {...jobLink(deviceId, job.parent_job_id,
+                        `Created by post-merge triage · Open parent ${shortId(job.parent_job_id)}`, onSelectJob)}
+                    >
+                      ↑ Parent
+                    </a>
+                  )}
+                  {job.triage_follow_up_ids.map((id, i, ids) => (
+                    <a
+                      key={id}
+                      className="stat-triage"
+                      {...jobLink(deviceId, id, `Open post-merge triage follow-up ${shortId(id)}`, onSelectJob)}
+                    >
+                      ↓ Follow-up{ids.length > 1 && ` ${i + 1}`}
+                    </a>
+                  ))}
                   {BUILTIN_CODING.has(job.workflow) && job.workflow_stats !== null && coding === null && (
                     <span
                       className="warn-pill"
@@ -337,10 +366,12 @@ export function StatsPane({
   const [order, setOrder] = useState<StatsOrder>({ sort: "created", descending: true });
   const [searchText, setSearchText] = useState("");
   const search = useDebounced(searchText).trim() || null;
+  const deviceIds = devices.map((d) => d.id).join();
+  // A new group or device set loads everything again, so the window must end now again too.
   const since = useMemo(() => {
     const hours = WINDOW_HOURS[windowKey];
     return hours === null ? null : new Date(Date.now() - hours * 3_600_000).toISOString();
-  }, [windowKey]);
+  }, [windowKey, group, deviceIds]);
   const onSelectRef = useRef(onSelectJob);
   onSelectRef.current = onSelectJob;
   const selectJob = useCallback(
@@ -354,7 +385,7 @@ export function StatsPane({
   );
 
   // Freeze unfinished values once per device so jobs changing mid-list cannot shift later pages.
-  const scope = JSON.stringify([group, since, devices.map((d) => d.id)]);
+  const scope = JSON.stringify([group, since, deviceIds]);
   const unfinished = useStatsRequests(
     scope,
     devices.map((device) => ({
@@ -400,11 +431,12 @@ export function StatsPane({
   });
   const totals = useStatsRequests(
     snapshot && JSON.stringify([snapshot, search]),
-    lists.map(({ device, asOf }) => ({
+    lists.map(({ device, asOf, jobs }) => ({
       device,
-      load: (signal) => fetchStatsSummary(device.baseUrl, filters, asOf, signal),
+      load: async (signal) => ({ jobs, summary: await fetchStatsSummary(device.baseUrl, filters, asOf, signal) }),
     })),
-    (summaries) => summaries.length ? totalStats(summaries, lists.flatMap((list) => list.jobs)) : null,
+    (loaded) =>
+      loaded.length ? totalStats(loaded.map((d) => d.summary), loaded.flatMap((d) => d.jobs)) : null,
   );
   const shown = totals.data;
   const loading = unfinished.loading || pages.loading;

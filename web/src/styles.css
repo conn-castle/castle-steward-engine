@@ -639,6 +639,8 @@ button.primary:disabled, button.secondary:disabled { opacity: 0.45; cursor: not-
 .stat-title:hover { text-decoration: underline; }
 .stat-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 2px; color: var(--text-3); }
 .stat-meta a { color: var(--accent-ink); }
+.stat-triage { padding: 1px 6px; border-radius: var(--radius-pill); background: var(--accent-soft); font: 600 11px/1.6 var(--font); text-decoration: none; white-space: nowrap; }
+.stat-triage:hover, .stat-triage:focus-visible { text-decoration: underline; }
 .stat-kv { display: flex; align-items: baseline; gap: 8px; }
 .stat-kv .stat-k { flex: 0 0 48px; }
 .stat-retro { cursor: auto; }

@@ -209,35 +209,39 @@ def test_breaking_epoch_migration_requires_zero_open_jobs(
 ) -> None:
     import castle_steward_engine.store as store_mod
 
-    store = Store(tmp_path)
-    jid = uuid4()
-    add_job(store, jid)
-    store.close()
+    db_path = tmp_path / "engine.db"
+    cfg = _alembic_cfg()
+    engine = create_sqlite_engine(URL.create("sqlite", database=str(db_path)))
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, _EPOCH_INTRO_REVISION)
+            conn.exec_driver_sql(
+                "INSERT INTO jobs (job_id, workflow, input_json, created_at, updated_at) "
+                "VALUES (?, 'demo', '{}', '2026-12-12T00:00:00Z', '2026-12-12T00:00:00Z')",
+                (uuid4().hex,),
+            )
+    finally:
+        engine.dispose()
 
-    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
     with pytest.raises(SchemaVersionError, match="stew-engine serve"):
         Store(tmp_path, create=False)
     with pytest.raises(SchemaVersionError, match=r"1 open job"):
         Store(tmp_path, create=True)
 
-    # Once every job has ended, an epoch-bump migration is allowed to run.
-    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH)
-    store = Store(tmp_path)
-    store.mark_ended(jid)
-    store.close()
+    # Once every job has ended, the epoch-bump migration is allowed to run.
+    with closing(sqlite3.connect(str(db_path))) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 1
+        raw.execute("UPDATE jobs SET ended_at = updated_at")
+        raw.commit()
+        Store(tmp_path, create=True).close()
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_EPOCH
 
-    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", SCHEMA_EPOCH + 1)
-    upgraded: list[str] = []
-
-    def _fake_upgrade(cfg: Config, rev: str) -> None:
-        upgraded.append(rev)
-        cfg.attributes["connection"].exec_driver_sql(f"PRAGMA user_version = {SCHEMA_EPOCH + 1}")
-
-    monkeypatch.setattr(command, "upgrade", _fake_upgrade)
-    with closing(Store(tmp_path, create=True)) as migrated:
-        assert upgraded == ["head"]
-        with migrated._read_engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SCHEMA_EPOCH + 1
+    # An engine from before the bump refuses the migrated database.
+    monkeypatch.setattr(store_mod, "SCHEMA_EPOCH", 1)
+    for create in (True, False):
+        with pytest.raises(SchemaVersionError, match="newer than code epoch 1"):
+            Store(tmp_path, create=create)
 
 
 def test_tolerant_stored_json_readers_and_strict_external_validation(tmp_path: Path) -> None:
@@ -568,7 +572,7 @@ def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) ->
         as_of = datetime.now(UTC)
         listed = engine.unfinished_stats(rating_kind="r", as_of=as_of)
         assert [job.job_id for job in listed] == ids[:8:-1]
-        full = engine.stats(job_ids=ids[9:])
+        full = engine.stats(job_ids=ids[9:], as_of=as_of)
         for job, row in zip(listed, full, strict=True):
             assert (job.job_id, job.phase, job.cost_usd) == (row.job_id, row.phase, row.cost_usd)
             assert job.rating == _average(row)
@@ -576,6 +580,23 @@ def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) ->
         engine.store.sync_evaluations(ids[11], [_rating(1, "late")])
         again = engine.unfinished_stats(rating_kind="r", as_of=as_of)
         assert [job.rating for job in again] == [job.rating for job in listed]
+        later = engine.stats(job_ids=ids[9:], as_of=as_of)
+        assert [row.evaluations for row in later] == [row.evaluations for row in full]
+
+
+def test_malformed_workflow_stats_lose_only_their_own_flags(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        before = engine.stats_summary()
+        with engine.store.db_engine.begin() as conn:
+            conn.exec_driver_sql(
+                """UPDATE jobs SET checkpoint_summary_json = '{"workflow_stats": [true]}'
+                WHERE job_id = ?""",
+                (ids[0].hex,),
+            )
+        flags = {p.phase: p.flags.get("merged", 0) for p in engine.stats_summary().phases}
+        expected = {p.phase: p.flags.get("merged", 0) for p in before.phases}
+        assert flags == {**expected, Phase.ABANDONED: expected[Phase.ABANDONED] - 1}
 
 
 def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:
@@ -589,7 +610,7 @@ def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:
 
 def test_search_matches_every_word_literally(tmp_path: Path) -> None:
     with closing(Store(tmp_path)) as store:
-        fix = add_job(store, title="Fix 100% CPU", group_name="repo-a", workflow="code")
+        fix = add_job(store, title="Équipe: Fix 100% CPU", group_name="repo-a", workflow="code")
         docs = add_job(store, title="Update docs", group_name="repo-a", workflow="ship")
         untitled = add_job(store, group_name="repo-b", workflow="code")
         for search, expected in (
@@ -599,6 +620,10 @@ def test_search_matches_every_word_literally(tmp_path: Path) -> None:
             ("repo-a missing", set()),
             ("0%", {fix}),
             ("_", set()),
+            ("équipe", {fix}),
+            ("--- repo", set()),
+            ("-", {fix, docs, untitled}),  # every group has one
+            ("- code-", set()),
             (str(untitled)[:13], {untitled}),
         ):
             assert {j.job_id for j in store.list_jobs(search=search)} == expected, search
@@ -630,6 +655,15 @@ def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -
             ]
         scans = [step for step in steps if re.match(r"SCAN (jobs|waits|turns|events)\b", step)]
         assert scans and all("INDEX" in step for step in scans), scans
+
+        # The API always sends `as_of`. Counting open jobs must not read the ended ones.
+        statements.clear()
+        assert store.count_jobs(ended=False, as_of=datetime.now(UTC)) == 3
+        ((sql, params),) = statements
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+        assert any("ix_jobs_open (created_at<?)" in step for step in plan), plan
+        assert not any("ix_jobs_created_at" in step or "SCAN" in step for step in plan), plan
 
 
 def _queries(store: Store) -> list[tuple[str, tuple[Any, ...]]]:
@@ -754,7 +788,7 @@ def test_stats_batches_activity_and_reuses_job_summaries(
         batch_sizes.clear()
         queries = _queries(store)
         assert {row.job_id: row for row in engine.stats()} == rows
-        assert not batch_sizes and len(queries) <= 5
+        assert not batch_sizes and len(queries) <= 6
 
         queries.clear()
         assert engine.stats(group="missing") == []

@@ -287,21 +287,31 @@ _SearchText = Annotated[str, Field(max_length=200)]
 _JobIds = Annotated[list[UUID], BeforeValidator(lambda raw: raw.split(",")), Field(max_length=500)]
 
 
-class _JobsQuery(BaseModel):
+class _SortedQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    ended: bool | None = None
+    sort: JobSort = JobSort.CREATED
+    descending: bool = True
+    offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _sort_final_values(self) -> Self:
+        if self.sort != JobSort.CREATED and not self.ended:
+            raise ValueError(f"sort={self.sort} needs ended=true, since unfinished jobs change")
+        return self
+
+
+class _JobsQuery(_SortedQuery):
     phase: Phase | None = None
     group: str | None = None
     workflow: str | None = None
     search: _SearchText | None = None
-    ended: bool | None = None
     as_of: AwareDatetime | None = None
     related_to: UUID | None = None
     # The other orders need activity that this endpoint does not derive.
     sort: Literal[JobSort.CREATED, JobSort.UPDATED, JobSort.COST] = JobSort.CREATED
-    descending: bool = True
     limit: int = Field(default=100, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
 
 
 class _WaitsQuery(BaseModel):
@@ -330,20 +340,10 @@ class _StatsSummaryQuery(BaseModel):
     as_of: AwareDatetime | None = None
 
 
-class _StatsQuery(_StatsSummaryQuery):
+class _StatsQuery(_StatsSummaryQuery, _SortedQuery):
     job_ids: _JobIds | None = None
-    ended: bool | None = None
-    sort: JobSort = JobSort.CREATED
-    descending: bool = True
     rating_kind: str | None = None  # the evaluations that `sort=rating` averages
     limit: int | None = Field(default=None, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
-
-    @model_validator(mode="after")
-    def _sort_final_values(self) -> Self:
-        if self.sort != JobSort.CREATED and not self.ended:
-            raise ValueError(f"sort={self.sort} needs ended=true, since unfinished jobs change")
-        return self
 
 
 class _JobEventsQuery(BaseModel):

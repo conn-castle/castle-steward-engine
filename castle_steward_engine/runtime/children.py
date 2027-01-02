@@ -54,7 +54,7 @@ def _create_children(
             )
         return [existing[job_id] for job_id in ids]
     if records:
-        context.store.create_jobs(records)
+        context.store.create_jobs(records, spawn_node=None if blocking else node_name)
     return records
 
 

@@ -29,7 +29,6 @@ from sqlalchemy import (
     delete,
     event,
     func,
-    not_,
     text,
     true,
     type_coerce,
@@ -61,6 +60,7 @@ from castle_steward_engine.sdk.events import (
     EventBase,
     JobCreatedEvent,
     JobFailedEvent,
+    JobTitleChangedEvent,
     ReplyRecordedEvent,
     TurnUsage,
     WaitOpenedEvent,
@@ -428,6 +428,10 @@ def create_sqlite_engine(url: URL) -> Engine:
     @event.listens_for(engine, "connect")
     def _on_sqlite_connect(dbapi_connection: Any, _connection_record: Any) -> None:
         dbapi_connection.isolation_level = None
+        # The built-in `lower` only handles ASCII, but the dashboard searches open jobs in Unicode.
+        dbapi_connection.create_function(
+            "lower", 1, lambda text: text and text.lower(), deterministic=True
+        )
         cursor = dbapi_connection.cursor()
         for pragma in SQLITE_PRAGMAS:
             cursor.execute(pragma)
@@ -632,7 +636,7 @@ class Store:
                     conflict = f"Checkout {lock_path} is already locked by active job {holder}"
             raise JobStateError(conflict) from exc
 
-    def create_jobs(self, jobs: Sequence[JobRecord]) -> None:
+    def create_jobs(self, jobs: Sequence[JobRecord], *, spawn_node: str | None = None) -> None:
         """Insert every job and its `job_created` event in one transaction."""
         with self._write_session() as session:
             for job in jobs:
@@ -641,6 +645,7 @@ class Store:
                     ts=datetime.now(UTC),
                     job_id=job.job_id,
                     workflow=job.workflow,
+                    spawn_node=spawn_node,
                     group=job.group_name,
                     title=job.title,
                 )
@@ -649,6 +654,28 @@ class Store:
                     session, job, conflict=f"Job {job.job_id} already exists or shares a lock path"
                 )
             session.commit()
+
+    def spawned_jobs(self, parent_ids: Collection[UUID], node: str) -> dict[UUID, list[UUID]]:
+        """Creation events are inserted in submission order within each atomic batch."""
+        result: dict[UUID, list[UUID]] = {}
+        if not parent_ids:
+            return result
+        with self._read_session() as session:
+            for batch in batched(dict.fromkeys(parent_ids), _SQLITE_IN_BATCH, strict=False):
+                stmt = (
+                    select(JobRecord.parent_job_id, JobRecord.job_id)
+                    .join(EventRecord, col(EventRecord.job_id) == JobRecord.job_id)
+                    .where(
+                        col(JobRecord.parent_job_id).in_(batch),
+                        EventRecord.type == "job_created",
+                        func.json_extract(EventRecord.payload_json, "$.spawn_node") == node,
+                    )
+                    .order_by(col(EventRecord.id))
+                )
+                for parent_id, child_id in session.exec(stmt):
+                    assert parent_id is not None
+                    result.setdefault(parent_id, []).append(child_id)
+        return result
 
     def list_child_jobs(self, job_id: UUID, task_id: str) -> list[JobRecord]:
         """Return one task's children in request order."""
@@ -771,6 +798,19 @@ class Store:
             removed = self._remove_stopped(session)
             session.commit()
         return removed or wake
+
+    def set_job_title(self, job_id: UUID, title: str) -> None:
+        """Record the accepted title once, including on replay after a pause."""
+        with self._write_session() as session:
+            job = session.get(JobRecord, job_id)
+            if job is None:
+                raise JobNotFoundError(f"Unknown job: {job_id}")
+            if job.title == title:
+                return
+            event = self._add_event(session, job_id, JobTitleChangedEvent, title=title)
+            job.title = event.title
+            job.updated_at = event.ts.isoformat()
+            session.commit()
 
     def claim_target_path(self, job_id: UUID, path: Path) -> None:
         """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""
@@ -928,25 +968,19 @@ class Store:
                 raise ValueError(f"{name} must be timezone-aware")
         if since is not None:
             conditions.append(col(JobRecord.created_at) >= since.astimezone(UTC).isoformat())
-        conditions += Store._before(JobRecord.created_at, until, as_of)
+        conditions += Store._before(JobRecord.created_at, until)
+        conditions += Store._as_of_conditions(filters.get("ended"), as_of)
         for word in (filters.get("search") or "").split():
-            conditions.append(
-                or_(
-                    *(
-                        col(column).icontains(word, autoescape=True)
-                        for column in (JobRecord.title, JobRecord.group_name, JobRecord.workflow)
-                    ),
-                    # IDs are stored as hex without dashes.
-                    type_coerce(job_id, AutoString).istartswith(
-                        word.replace("-", ""), autoescape=True
-                    ),
+            matches = [
+                col(column).icontains(word, autoescape=True)
+                for column in (JobRecord.title, JobRecord.group_name, JobRecord.workflow)
+            ]
+            # IDs are stored as hex without dashes.
+            if id_prefix := word.replace("-", ""):
+                matches.append(
+                    type_coerce(job_id, AutoString).istartswith(id_prefix, autoescape=True)
                 )
-            )
-        if (ended := filters.get("ended")) is not None:
-            has_ended = and_(
-                col(JobRecord.ended_at).is_not(None), *Store._before(JobRecord.ended_at, as_of)
-            )
-            conditions.append(has_ended if ended else not_(has_ended))
+            conditions.append(or_(*matches))
         if (related_to := filters.get("related_to")) is not None:
             parent = select(JobRecord.parent_job_id).where(job_id == related_to)
             conditions.append(
@@ -956,6 +990,24 @@ class Store:
                 )
             )
         return conditions
+
+    @staticmethod
+    def _as_of_conditions(ended: bool | None, as_of: datetime | None) -> list[ColumnElement[bool]]:
+        """Match jobs created before `as_of` whose `ended` was this at that time."""
+        created = Store._before(JobRecord.created_at, as_of)
+        ended_at = col(JobRecord.ended_at)
+        if ended is None:
+            return created
+        if ended:
+            return [*created, ended_at.is_not(None), *Store._before(JobRecord.ended_at, as_of)]
+        still_open = and_(ended_at.is_(None), *created)
+        if as_of is None:
+            return [still_open]
+        # Stating every bound in each half lets SQLite count with `ix_jobs_open` and
+        # `ix_jobs_ended` instead of reading all history. `updated_at` is never before `ended_at`.
+        bound = as_of.astimezone(UTC).isoformat()
+        ended_since = and_(ended_at >= bound, col(JobRecord.updated_at) >= bound, *created)
+        return [or_(still_open, ended_since)]
 
     @staticmethod
     def _job_sort_key(sort: JobSort, rating_kind: str | None) -> SQLColumnExpression[Any]:
@@ -1809,7 +1861,11 @@ class Store:
             select(stat.c.key, func.count())
             .select_from(JobRecord)
             .join(stat, true())
-            .where(job_id.in_(in_scope.where(abandoned)), stat.c.type == "true")
+            .where(
+                job_id.in_(in_scope.where(abandoned)),
+                stat.c.type == "true",
+                func.typeof(stat.c.key) == "text",  # a list's keys are numbers
+            )
             .group_by(stat.c.key)
         )
         # A join would let SQLite read every turn and rating before checking its job.
@@ -1867,7 +1923,9 @@ class Store:
         with self._read_session() as session:
             return dict(session.exec(stmt).all())
 
-    def list_evaluations(self, job_ids: Sequence[UUID]) -> dict[UUID, list[EvaluationStats]]:
+    def list_evaluations(
+        self, job_ids: Sequence[UUID], *, as_of: datetime | None = None
+    ) -> dict[UUID, list[EvaluationStats]]:
         """Load ratings and scores together, below SQLite's host parameter limit."""
         if not job_ids:
             return {}
@@ -1879,7 +1937,10 @@ class Store:
                 rows = session.exec(
                     select(EvaluationRecord, score.category, score.score)
                     .join(score)
-                    .where(col(EvaluationRecord.job_id).in_(batch))
+                    .where(
+                        col(EvaluationRecord.job_id).in_(batch),
+                        *self._before(EvaluationRecord.created_at, as_of),
+                    )
                     .order_by(col(EvaluationRecord.id), col(score.category))
                 )
                 for _, group in groupby(rows, key=lambda row: row[0].id):

@@ -171,8 +171,10 @@ export function matchesSearch(
   if (!search) return true;
   const fields = [job.title ?? "", job.group, job.workflow].map((text) => text.toLowerCase());
   const id = job.job_id.replaceAll("-", "");
-  return search.toLowerCase().split(/\s+/).every((word) =>
-    fields.some((text) => text.includes(word)) || id.startsWith(word.replaceAll("-", "")));
+  return search.toLowerCase().split(/\s+/).every((word) => {
+    const idPrefix = word.replaceAll("-", "");
+    return fields.some((text) => text.includes(word)) || (idPrefix !== "" && id.startsWith(idPrefix));
+  });
 }
 
 /** The jobs in a view of open jobs. */
@@ -382,6 +384,8 @@ function createDeviceController(
         ...d.openWaits.filter((w) => newer(w.job_id)),
       ],
       loaded: true,
+      // A failed first refresh marks the device offline, although its event stream is still open.
+      status: d.status === "offline" && rt.closeStream ? "live" : d.status,
     }));
     applyGroups(deviceId, groups, seq);
     // A new or reset stream can skip the event that resolved a job. This snapshot settles only

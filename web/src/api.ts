@@ -324,6 +324,14 @@ export async function fetchStats(
     if (!Array.isArray(job.evaluations) || !job.evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
+    if (
+      !Array.isArray(job.triage_follow_up_ids) ||
+      !job.triage_follow_up_ids.every((id) => typeof id === "string") ||
+      typeof job.is_triage_follow_up !== "boolean" ||
+      (job.is_triage_follow_up && typeof job.parent_job_id !== "string")
+    ) {
+      throw new Error("Malformed /api/stats triage links");
+    }
   }
   return { rows: res.stats, total: res.total, asOf: res.as_of };
 }
@@ -347,14 +355,13 @@ export async function fetchUnfinishedDetails(
 ): Promise<(JobStats & UnfinishedStats)[]> {
   if (listed.length === 0) return [];
   const query = { job_ids: listed.map((job) => job.job_id).join() };
-  const page = { offset: 0, limit: listed.length, asOf: null, signal };
+  const page = { offset: 0, limit: listed.length, asOf, signal };
   const { rows } = await fetchStats(baseUrl, query, page);
   const details = new Map(rows.map((job) => [job.job_id, job]));
   return listed.map((job) => {
     const detail = details.get(job.job_id);
     if (!detail) throw new Error(`No statistics for job ${job.job_id}`);
-    const evaluations = detail.evaluations.filter((e) => e.created_at < asOf);
-    return { ...detail, ...job, evaluations };
+    return { ...detail, ...job };
   });
 }
 

@@ -43,6 +43,8 @@ class JobStats(JobSummary, JobActivity):
     """One job's row in the statistics dashboard."""
 
     evaluations: list[EvaluationStats]
+    is_triage_follow_up: bool
+    triage_follow_up_ids: tuple[UUID, ...]
     workflow_stats: dict[str, JsonValue] | None = None
 
 

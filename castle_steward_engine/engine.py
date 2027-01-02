@@ -974,16 +974,22 @@ class Engine:
             **filters,
         )
         job_ids = [job.job_id for job, _ in jobs]
-        evaluations = self.store.list_evaluations(job_ids)
+        evaluations = self.store.list_evaluations(job_ids, as_of=filters.get("as_of"))
         activity = self.store.saved_activity(job_ids)
         activity |= self._derive_activity(
             (job.job_id, job.phase, job.ended_at) for job, _ in jobs if job.job_id not in activity
         )
+        # A row's parent can be outside this page.
+        parent_ids = {job.parent_job_id for job, _ in jobs if job.parent_job_id}
+        follow_ups = self.store.spawned_jobs(parent_ids.union(job_ids), "spawn_triage_jobs")
         return [
             JobStats(
                 **dict(job),
                 **dict(activity[job.job_id]),
                 evaluations=evaluations.get(job.job_id, []),
+                is_triage_follow_up=job.parent_job_id is not None
+                and job.job_id in follow_ups.get(job.parent_job_id, ()),
+                triage_follow_up_ids=tuple(follow_ups.get(job.job_id, ())),
                 workflow_stats=self._workflow_stats(record),
             )
             for job, record in jobs

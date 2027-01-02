@@ -391,7 +391,14 @@ def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
         assert _ids("sort=created&descending=false") == [open_id, str(ended)]
         for query, total in (("limit=1", 2), ("search=ended", 1), ("phase=queued", None)):
             assert client.get(f"/api/jobs?{query}").json()["total"] == total
-        for query in ("sort=bogus", "sort=engine_time", "search=" + "x" * 201):
+        # Open jobs' costs and update times change, so pages sorted by them could repeat rows.
+        for query in (
+            "sort=bogus",
+            "sort=engine_time",
+            "sort=cost",
+            "ended=false&sort=updated",
+            "search=" + "x" * 201,
+        ):
             assert client.get(f"/api/jobs?{query}").status_code == 422
         assert client.get("/api/groups").json() == {"groups": [{"name": "grp", "ended_jobs": 1}]}
 
@@ -1316,8 +1323,8 @@ def test_jobs_node_replays_atomic_waves_and_releases_the_runner(
 
         create_jobs = sup.store.create_jobs
 
-        def crash_after_commit(jobs: Any) -> None:
-            create_jobs(jobs)
+        def crash_after_commit(jobs: Any, **kwargs: Any) -> None:
+            create_jobs(jobs, **kwargs)
             raise SimulatedCrash
 
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
@@ -1376,7 +1383,7 @@ def test_spawn_node_does_not_block_parent_and_rejects_inconsistent_replays(
     names = ["x", "y"]
 
     def ask(_state: DemoState) -> list[ChildJob]:
-        return [ChildJob(workflow="demo", input=_DemoInput(name=n)) for n in names]
+        return [ChildJob(workflow="code-and-ship", input=_DemoInput(name=n)) for n in names]
 
     batch: Graph[DemoState] = Graph()
     batch.spawn(
@@ -1386,18 +1393,18 @@ def test_spawn_node_does_not_block_parent_and_rejects_inconsistent_replays(
         summary=lambda _s, ids: NodeSummary(summary=f"{len(ids)} spawned"),
     ).entry("spawn").edge("spawn", END)
     workflows = {
-        "batch": Workflow("batch", DemoInput, DemoState, batch),
-        "demo": _wait_workflow(),
+        "ship": Workflow("ship", DemoInput, DemoState, batch),
+        "code-and-ship": replace(_wait_workflow(), name="code-and-ship"),
     }
     sup = _sup(tmp_path, workflows=workflows, installed_version="1.0.0")
     try:
         orig_create = sup.store.create_jobs
 
-        def crash_once(jobs: Sequence[Any]) -> None:
-            orig_create(jobs)
+        def crash_once(jobs: Sequence[Any], **kwargs: Any) -> None:
+            orig_create(jobs, **kwargs)
             raise SimulatedCrash
 
-        parent = sup.engine.start("batch", {"items": ["x", "y"]}).job_id
+        parent = sup.engine.start("ship", {"items": ["x", "y"]}).job_id
         with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
             patch.setattr(sup.store, "create_jobs", crash_once)
             sup.engine.run(parent)
@@ -1414,8 +1421,9 @@ def test_spawn_node_does_not_block_parent_and_rejects_inconsistent_replays(
         children = [j for j in sup.list_jobs() if j.parent_job_id == parent]
         children.sort(key=lambda c: c.title or "")
         assert [c.title for c in children] == names
+        assert not any(r.is_triage_follow_up or r.triage_follow_up_ids for r in sup.engine.stats())
         assert all(c.phase == Phase.QUEUED for c in children)
-        assert [n.kind for n in workflows["batch"].describe().nodes] == ["jobs"]
+        assert [n.kind for n in workflows["ship"].describe().nodes] == ["jobs"]
         assert done.phase == Phase.COMPLETED and done.state is not None
         assert done.state["results"] == [str(c.job_id) for c in children]
         steps = [e for e in sup.engine.events(parent) if isinstance(e, StepEvent)]

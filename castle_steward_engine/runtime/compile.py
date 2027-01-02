@@ -162,7 +162,11 @@ def _run_agent(
             interrupt_wait=partial(_interrupt_wait, services),
             summary=node.summary,
         )
-        return node.then(state, result)
+        update = node.then(state, result)
+        if node.job_title is not None and (title := node.job_title(state, result)) is not None:
+            context = services.context
+            context.store.set_job_title(context.job_id, title)
+        return update
     except (TurnFailedError, IncompleteWorkError) as exc:
         if node.best_effort:
             services.warn(
