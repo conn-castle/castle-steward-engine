@@ -257,10 +257,13 @@ def test_code_prompts_omit_checkout_and_reject_undefined(
     )
     stuck = coding_waits.ask_code_review_stuck(r2_state)
     labels = {o.id: o.label for o in stuck.questions[0].options}
-    assert labels[proceed_esc.action] == "Apply instructions and proceed (no re-review)"
+    assert (
+        labels[proceed_esc.action]
+        == "Apply my instructions and proceed without further local review"
+    )
     assert stuck.context and "Blocking findings by round: 1 → 1." in stuck.context
     assert "**Latest reviewer feedback**" in stuck.context
-    assert "`muse`: reopened on draining edge" in stuck.context
+    assert "`muse` requested changes — reopened on draining edge" in stuck.context
     assert "reopened (previously marked fixed: patched)" in stuck.details[0].body
     assert "— fixed:" not in stuck.details[0].body
     retry_stuck = coding_waits.ask_code_review_stuck(
