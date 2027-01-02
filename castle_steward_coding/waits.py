@@ -736,7 +736,7 @@ def _ready_pr_decision(
 
 
 def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWait:
-    """Human PR checkpoint: a Blocked escalation, Needs Judgment, or Ready to Merge approval."""
+    """Human PR checkpoint for planned approvals and blocked escalations."""
     pr = state.require_pr()
     attempt = pr.current
     readiness = state.require_readiness()
@@ -778,6 +778,16 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
     notice = md.bullets(state.failed_admin_merge())
     if state.blocked_since_failed_admin_merge():
         notice += "\n\nTo retry, choose **Admin merge** if offered."
+    review_only = (
+        cause is not None
+        and cause.kind == "pr_not_ready"
+        and verdict is not None
+        and verdict.decision == "merge"
+        and not open_req
+        and not state.failed_admin_merge()
+        and readiness.can_admin_merge
+        and readiness.only_review_required
+    )
     if cause is not None:
         spec = _blocked_pr_decision(state, reason, readiness, cause, open_req)
     else:
@@ -809,7 +819,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
         alternate_diff=delta if full else None,
         context="\n\n".join(filter(None, (notice, spec.context, behind_text, conflict_note))),
         links=_pr_links(attempt),
-        badge=spec.badge,
+        badge=waits.WaitBadge(label="Review Required", tone="input") if review_only else spec.badge,
         subject=_pr_subject(readiness),
         stats=spec.stats,
         meta=history + _pr_meta(readiness) + _full_diff_meta(git.full_diff),
@@ -831,7 +841,7 @@ def ask_pr_decision(state: ShipStateBase, git: GitSummary) -> waits.QuestionsWai
             _commits_detail(git, readiness.head_sha, prior_approval),
             _checks_detail(readiness),
         ),
-        is_escalation=cause is not None,
+        is_escalation=cause is not None and not review_only,
         version=_pr_version(pr, readiness),
     )
 

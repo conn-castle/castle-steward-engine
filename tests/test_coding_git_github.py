@@ -591,6 +591,7 @@ def test_check_registration_window(
     silent = {"check_suites": [gh_suite("Preview App")]}
     opt = {"name": "optional", "status": "COMPLETED", "conclusion": "SUCCESS"}
     blocked = {"mergeStateStatus": "BLOCKED", "checks": [opt]}
+    review = {**blocked, "reviewDecision": "REVIEW_REQUIRED"}
     wait = partial(wait_for_readiness, tmp_path, head="sha", pr_number=1, timeout_seconds=1800)
     for extra, poll, reg, waited, ready in (
         ({}, 5, True, 0, True),
@@ -600,6 +601,8 @@ def test_check_registration_window(
         (silent, 90, True, 30, True),
         (silent, 5, False, 0, True),
         (blocked, 90, True, 30, False),
+        ({**review, "checks": []}, 90, True, 30, False),
+        (review, 90, True, 0, False),
         ({**blocked, "checks": [{**opt, "conclusion": "FAILURE"}]}, 90, True, 0, False),
         ({**blocked, "reviewDecision": "CHANGES_REQUESTED"}, 90, True, 0, False),
     ):

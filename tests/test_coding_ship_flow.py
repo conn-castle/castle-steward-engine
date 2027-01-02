@@ -1583,7 +1583,13 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
         "lock": "could not confirm whether it finished",
     }.get(case, "")
     with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
-        card = expect_wait(eng.run(jid), "ask_pr_decision")
+        planned = gate == "merge"
+        card = expect_wait(eng.run(jid), "ask_pr_decision", escalation=not planned)
+        blocked = waits.WaitBadge(label="Blocked", tone="blocked")
+        review = waits.WaitBadge(label="Review Required", tone="input")
+        assert card.wait.badge == (review if planned else blocked)
+        (row,) = eng.stats()
+        assert (row.planned_wait_count, row.escalation_wait_count) == (planned, not planned)
         shown = ("PR #88", head[:12], "Review approval required")
         assert all(text in _admin_warning(card.wait) for text in shown)
         if case == "ready_later":  # A conflict stops the admin merge before the PR becomes ready.
@@ -1620,6 +1626,7 @@ def test_admin_merge_covers_only_what_the_human_confirmed(
                     coding_ship._step_admin_merge(ShipState.model_validate(done.state), Mock())
             return
         card = expect_wait(done, "ask_pr_decision", escalation=True)
+        assert card.wait.badge == blocked
         assert claim not in str(card.wait)
 
         steps = node_summaries(eng, jid)
