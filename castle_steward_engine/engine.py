@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import batched
 from pathlib import Path
@@ -77,7 +77,6 @@ from castle_steward_engine.status import (
     JobFilters,
     JobSort,
     JobStatus,
-    JobSummary,
     PendingWait,
     Phase,
     RunResult,
@@ -965,7 +964,7 @@ class Engine:
         Sorting by engine time or human wait puts unfinished jobs last, since theirs still change.
         """
         if sort in (JobSort.ENGINE_TIME, JobSort.HUMAN_WAIT):
-            self._save_final_activity(**filters)
+            self._derive_activity(self.store.missing_activity(**filters))
         jobs = self.store.list_job_snapshots(
             sort=sort,
             descending=descending,
@@ -978,7 +977,7 @@ class Engine:
         evaluations = self.store.list_evaluations(job_ids)
         activity = self.store.saved_activity(job_ids)
         activity |= self._derive_activity(
-            [job for job, _ in jobs if job.job_id not in activity], now=datetime.now(UTC)
+            (job.job_id, job.phase, job.ended_at) for job, _ in jobs if job.job_id not in activity
         )
         return [
             JobStats(
@@ -996,7 +995,7 @@ class Engine:
         """Summarize every matching unfinished job. `stats` adds the details, which can be large."""
         filters["ended"] = False
         jobs = self.store.list_job_snapshots(**filters)
-        activity = self._derive_activity([job for job, _ in jobs], now=datetime.now(UTC))
+        activity = self._derive_activity((job.job_id, job.phase, job.ended_at) for job, _ in jobs)
         ratings = self.store.average_ratings(rating_kind, **filters)
         return [
             UnfinishedStats(
@@ -1020,34 +1019,26 @@ class Engine:
 
     def stats_summary(self, **filters: Unpack[JobFilters]) -> StatsSummary:
         """Total the statistics of every matching ended job. Unfinished jobs still change."""
-        self._save_final_activity(**filters)
+        self._derive_activity(self.store.missing_activity(**filters))
         return self.store.ended_stats_summary(**filters)
 
-    def _save_final_activity(self, **filters: Unpack[JobFilters]) -> None:
-        """Save activity for every matching ended job that has none yet."""
-        filters["ended"] = True
-        unsaved = self.store.list_job_snapshots(activity_unsaved=True, **filters)
-        self._derive_activity([job for job, _ in unsaved], now=datetime.now(UTC))
-
     def _derive_activity(
-        self, jobs: Sequence[JobSummary], *, now: datetime
+        self, jobs: Iterable[tuple[UUID, Phase, str | None]]
     ) -> dict[UUID, JobActivity]:
-        """Replay activity events, saving the results of ended jobs, which can no longer change."""
+        """Replay activity events, saving only ended jobs, whose totals can no longer change."""
+        now = datetime.now(UTC)
         activity: dict[UUID, JobActivity] = {}
         for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
-            final: dict[UUID, JobActivity] = {}
             payloads = self.store.event_payloads_for_jobs(
-                [job.job_id for job in batch], types=ACTIVITY_EVENT_TYPES
+                [jid for jid, _, _ in batch], types=ACTIVITY_EVENT_TYPES
             )
-            for job in batch:
-                events = [parse_run_event(raw) for raw in payloads.pop(job.job_id, ())]
-                end = datetime.fromisoformat(job.ended_at) if job.ended_at else now
-                derived = derive_job_activity(events, phase=job.phase, now=end)
-                activity[job.job_id] = derived
-                if job.ended_at:
-                    final[job.job_id] = derived
-            del payloads
-            self.store.save_activity(final)
+            for jid, phase, ended_at in batch:
+                activity[jid] = derive_job_activity(
+                    map(parse_run_event, payloads.pop(jid, ())),
+                    phase=phase,
+                    now=datetime.fromisoformat(ended_at) if ended_at else now,
+                )
+            self.store.save_activity({jid: activity[jid] for jid, _, end in batch if end})
         return activity
 
     def check_active_jobs(self) -> CheckResult:

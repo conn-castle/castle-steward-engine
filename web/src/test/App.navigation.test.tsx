@@ -6,7 +6,8 @@ import { makeJob, textWait } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
 describe("App navigation and job selection", () => {
-  const ended = (n: number, title: string, minutesAgo: number) => {
+  const peer = { device_id: "rem", name: "Peer", url: "https://peer.example.ts.net" };
+  const ended = (n: number, title = `Local ${n}`, minutesAgo = n) => {
     const time = new Date(Date.UTC(2026, 0, 2) - minutesAgo * 60_000).toISOString();
     return makeJob(`33333333-3333-4333-8333-${String(n).padStart(12, "0")}`, title, {
       phase: "completed", created_at: time, updated_at: time, ended_at: time,
@@ -114,19 +115,8 @@ describe("App navigation and job selection", () => {
   });
 
   it("pages, searches and sorts history merged from several devices", async () => {
-    const remoteUrl = "https://peer.example.ts.net";
-    const jobs = Array.from({ length: 120 }, (_, n) => ended(n, `Local ${n}`, n));
-    const old = ended(999, "Peer job", 70.5);
-    const { instances } = mockDashboard({
-      devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }],
-      jobs,
-      respond(url) {
-        if (!url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) return undefined;
-        const query = new URL(url).searchParams;
-        const found = "Peer job".includes(query.get("search") ?? "") && query.get("offset") === "0";
-        return jsonResponse({ jobs: found ? [old] : [], total: 1, as_of: old.updated_at });
-      },
-    });
+    const jobs = Array.from({ length: 120 }, (_, n) => ended(n));
+    const { instances } = mockDashboard({ devices: [peer], jobs, peerJobs: [ended(999, "Peer job", 70.5)] });
     render(<App />);
 
     // Nothing is open, so the dashboard falls back to history and opens its newest job.
@@ -180,16 +170,11 @@ describe("App navigation and job selection", () => {
   });
 
   it("can leave a later page that one device failed to load", async () => {
-    const remoteUrl = "https://peer.example.ts.net";
-    const peerJobs = Array.from({ length: 5 }, (_, n) => ended(900 + n, `Peer ${n}`, 900 + n));
+    const peerJobs = Array.from({ length: 5 }, (_, n) => ended(900 + n, `Peer ${n}`));
     mockDashboard({
-      devices: [{ device_id: "rem", name: "Peer", url: remoteUrl }],
-      jobs: Array.from({ length: 60 }, (_, n) => ended(n, `Local ${n}`, n)),
+      devices: [peer], peerJobs, jobs: Array.from({ length: 60 }, (_, n) => ended(n)),
       respond(url) {
         if (url.startsWith("/api/jobs?") && url.includes("offset=50")) return jsonResponse({ message: "db busy" }, 500);
-        if (url.startsWith(`${remoteUrl}/api/jobs?ended=true`)) {
-          return jsonResponse({ jobs: peerJobs, total: 5, as_of: peerJobs[0].updated_at });
-        }
       },
     });
     render(<App />);
@@ -205,7 +190,7 @@ describe("App navigation and job selection", () => {
   it("bounds requests and rows for a large open backlog, and lists every child job", async () => {
     const parent = makeJob("22222222-2222-4222-8222-222222222220", "Batch", { phase: "waiting" });
     const children = Array.from({ length: 1200 }, (_, n) => ({
-      ...ended(n, `Child ${n}`, n), phase: "failed" as const, ended_at: null, parent_job_id: parent.job_id,
+      ...ended(n, `Child ${n}`), phase: "failed" as const, ended_at: null, parent_job_id: parent.job_id,
     }));
     const { fetched } = mockDashboard({ jobs: [...children, parent] });
     location.hash = `#job=${parent.job_id}`;
@@ -219,7 +204,7 @@ describe("App navigation and job selection", () => {
   });
 
   it("keeps every open job when another ends while the list loads", async () => {
-    const jobs = Array.from({ length: 501 }, (_, n) => makeJob(ended(n, "", 0).job_id, `Open ${n}`, { phase: "failed" }));
+    const jobs = Array.from({ length: 501 }, (_, n) => makeJob(ended(n).job_id, `Open ${n}`, { phase: "failed" }));
     mockDashboard({
       jobs,
       respond(url) {
@@ -241,11 +226,10 @@ describe("App navigation and job selection", () => {
       ],
     });
     render(<App />);
-    const list = within(screen.getByRole("region", { name: "Job list" }));
-    await waitFor(() => expect(list.getAllByRole("link")).toHaveLength(2));
+    await waitFor(() => expect(titles()).toHaveLength(2));
     for (const [text, count] of [["WEB login", 1], ["web missing", 0], ["55555555-5555", 1], [" ", 2]] as const) {
-      fireEvent.change(list.getByRole("searchbox"), { target: { value: text } });
-      expect(list.queryAllByRole("link"), text).toHaveLength(count);
+      fireEvent.change(list().getByRole("searchbox"), { target: { value: text } });
+      expect(titles(), text).toHaveLength(count);
     }
   });
 
@@ -295,22 +279,18 @@ describe("App navigation and job selection", () => {
     const waiting = makeJob("77777777-7777-4777-8777-777777777772", "Needs reply", {
       phase: "waiting", updated_at: "2026-01-01T00:00:02Z",
     });
-    let releaseRemote!: () => void;
-    const remoteReady = new Promise<void>((resolve) => (releaseRemote = resolve));
-    mockDashboard({
+    const { hold } = mockDashboard({
       devices: [{ device_id: "rem-1", name: "Slow", url: remoteUrl }],
       jobs: [failed],
-      respond(url) {
-        if (url.startsWith(`${remoteUrl}/api/jobs?`)) return remoteReady.then(() => jsonResponse({ jobs: [waiting] }));
-        if (url === `${remoteUrl}/api/jobs/${waiting.job_id}`) return jsonResponse(waiting);
-      },
+      peerJobs: [waiting],
     });
+    const releaseRemote = hold(`GET ${remoteUrl}/api/jobs?ended=false&limit=500&offset=0`);
 
     render(<App />);
     const list = within(screen.getByRole("region", { name: "Job list" }));
     await list.findByRole("link", { name: /Broken run/ });
     expect(screen.queryByRole("heading", { name: "Broken run" })).toBeNull();
-    releaseRemote();
+    await releaseRemote({ jobs: [waiting], total: 1, as_of: waiting.updated_at });
     await screen.findByRole("heading", { name: "Needs reply" });
     const link = list.getByRole<HTMLAnchorElement>("link", { name: /Needs reply/ });
     expect(link.hash).toBe(`#device=rem-1&job=${waiting.job_id}`);
@@ -410,13 +390,8 @@ describe("App navigation and job selection", () => {
       job_id: "88888888-8888-4888-8888-888888888889",
       title: "Second running task",
     };
-    let jobsFetchCount = 0;
-    const { instances } = mockDashboard({
-      jobs: [job],
-      respond(url) {
-        if (url.startsWith("/api/jobs?") && ++jobsFetchCount > 1) return jsonResponse({ jobs: [job, job2] });
-      },
-    });
+    const jobs = [job];
+    const { instances } = mockDashboard({ jobs });
 
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Running task" })).toBeTruthy());
@@ -426,6 +401,7 @@ describe("App navigation and job selection", () => {
     await waitFor(() =>
       expect(screen.getByText(/Select a job to inspect its graph/i)).toBeTruthy(),
     );
+    jobs.push(job2);
     instances[0].emit("ready");
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /All Active Jobs\s*2/i })).toBeTruthy(),

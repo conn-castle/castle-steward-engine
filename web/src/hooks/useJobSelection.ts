@@ -3,8 +3,8 @@ import {
   type ApiError,
   controlJob,
   fetchAllJobEvents,
+  fetchAllJobs,
   fetchJobDetail,
-  fetchRelatedJobs,
   mergeEvents,
   openJobDiff,
   replyToWait,
@@ -20,7 +20,15 @@ import {
   type ViewFilterState,
   type WaitDraft,
 } from "../view-types";
-import { countEnded, getActiveDevices, isInView, type useDevices } from "./useDevices";
+import {
+  buildOldestWaitMap,
+  buildVisiblePool,
+  countEnded,
+  getActiveDevices,
+  isInView,
+  listOpenJobs,
+  type useDevices,
+} from "./useDevices";
 import type { useResponsiveShell } from "./useResponsiveShell";
 
 export interface SelectionState {
@@ -98,14 +106,13 @@ export function useJobSelection({
   devices,
   shell,
   viewRef,
-  listJobs,
+  historyJobs,
   onFallbackScope,
 }: {
   devices: ReturnType<typeof useDevices>;
   shell: ReturnType<typeof useResponsiveShell>;
   viewRef: RefObject<ViewFilterState>;
-  /** The jobs a view lists, or none while its page is loading. */
-  listJobs: (view: ViewFilterState) => JobWithDevice[];
+  historyJobs: JobWithDevice[] | null;
   onFallbackScope: (nextScope: string) => void;
 }) {
   const [selection, setSelection] = useState<SelectionState>(INITIAL_SELECTION);
@@ -145,7 +152,7 @@ export function useJobSelection({
   };
 
   const loadRelated = async (dev: DeviceInfo, jobId: string) => {
-    const fetched = await fetchRelatedJobs(dev.baseUrl, jobId);
+    const fetched = await fetchAllJobs(dev.baseUrl, { related_to: jobId });
     if (asyncRef.current.disposed || !isSelected(dev.id, jobId)) return;
     const related = new Map(fetched.map((j) => [j.job_id, j]));
     // A live update can beat this response. Ended jobs never reopen, and new children can be missing.
@@ -235,25 +242,20 @@ export function useJobSelection({
     const candidates = preferred
       ? [preferred, ...allDevices.filter((d) => d.id !== preferred.id)]
       : allDevices;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+    // An ended job is usually unlisted. Open the first match without waiting for slow peers.
+    const failed: string[] = [];
     const lookups = candidates.map(async (dev) => {
-      const timeoutId = window.setTimeout(() => controller.abort(), 5000);
       try {
-        await fetchJobDetail(dev.baseUrl, hash.jobId, controller.signal);
-        return { dev, status: 200 };
-      } catch (err) {
-        return { dev, status: (err as ApiError).status ?? 0 };
-      } finally {
-        window.clearTimeout(timeoutId);
+        await fetchJobDetail(dev.baseUrl, hash.jobId, signal);
+        return dev;
+      } catch (error) {
+        if ((error as ApiError).status !== 404) failed.push(dev.name);
+        throw error;
       }
     });
-    // Ended jobs are usually unlisted, so do not make one wait for a slow device that lacks it.
-    const hit = await Promise.any(
-      lookups.map(async (lookup) => {
-        const result = await lookup;
-        if (result.status !== 200) throw new Error("Not found");
-        return result.dev;
-      }),
-    ).catch(() => null);
+    const hit = await Promise.any(lookups).catch(() => null);
+    controller.abort();
     if (asyncRef.current.unlistedInFlight?.controller === controller) {
       asyncRef.current.unlistedInFlight = null;
     }
@@ -262,11 +264,9 @@ export function useJobSelection({
       await selectJob(hit.id, hash.jobId, { historyMode: "none" });
       return true;
     }
-    const results = await Promise.all(lookups);
     if (!shouldReport()) return false;
-    const failed = results.filter((r) => r.status !== 404).map((r) => r.dev.name);
     showNotFound(
-      results.some((r) => r.status === 404)
+      failed.length < candidates.length
         ? {
             ...hash,
             heading: "Job not found",
@@ -287,6 +287,15 @@ export function useJobSelection({
           },
     );
     return false;
+  };
+
+  const openJobs = (view: ViewFilterState) => {
+    const current = devices.getDevices();
+    return listOpenJobs(
+      buildVisiblePool(current, view.deviceFilter),
+      buildOldestWaitMap(current, view.deviceFilter),
+      view,
+    );
   };
 
   const maybeAutoSelect = async (): Promise<boolean> => {
@@ -311,14 +320,14 @@ export function useJobSelection({
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
-    let visible = listJobs(viewRef.current);
+    let visible = historyJobs ?? openJobs(viewRef.current);
     if (allLoaded && !asyncRef.current.bootFallbackDone) {
       asyncRef.current.bootFallbackDone = true;
       if (visible.length === 0 && viewRef.current.scope === "attention") {
         const active = getActiveDevices(currentDevices, viewRef.current.deviceFilter);
         if (active.some((d) => d.jobs.some((j) => !TERMINAL.has(j.phase)))) onFallbackScope("active");
         else if (countEnded(active) > 0) onFallbackScope("history");
-        visible = listJobs(viewRef.current);
+        visible = openJobs(viewRef.current);
       }
     }
     // While devices are still loading, only a job awaiting a reply may claim the detail pane early,
@@ -338,6 +347,10 @@ export function useJobSelection({
     return false;
   };
 
+  useEffect(() => {
+    if (historyJobs?.length) void maybeAutoSelect();
+  }, [historyJobs]);
+
   const clearSelection = () => {
     asyncRef.current.detailLoadSeq += 1;
     cancelUnlistedLookup();
@@ -350,7 +363,7 @@ export function useJobSelection({
     const { job, deviceId } = selectionRef.current;
     // The selected job can belong in history without being on the page that loads.
     if (job && (!next.deviceFilter || next.deviceFilter === deviceId) && isInView(job, next)) return;
-    const nextVisible = listJobs(next);
+    const nextVisible = openJobs(next);
     if (nextVisible.some((j) => isSelected(j._device.id, j.job_id))) return;
     clearSelection();
     if (nextVisible.length > 0 && window.innerWidth > 860) {
@@ -546,7 +559,6 @@ export function useJobSelection({
     openingDiffJobId,
     submittingWait,
     selectJob,
-    maybeAutoSelect,
     reconcileSelectionForView,
     toggleWarnings: () => setWarningsOpen((v) => !v),
     toggleNodeFilter: (nodeName: string) =>

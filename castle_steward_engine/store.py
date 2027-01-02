@@ -38,7 +38,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased, defer
-from sqlalchemy.sql.expression import SQLColumnExpression, Subquery
+from sqlalchemy.sql.expression import SQLColumnExpression
 from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 from sqlmodel.sql.sqltypes import AutoString
@@ -83,6 +83,7 @@ from castle_steward_engine.status import (
     Phase,
     TurnStatus,
     derive_phase,
+    ended_phase,
 )
 from castle_steward_engine.version import SCHEMA_EPOCH
 
@@ -967,12 +968,7 @@ class Store:
             cost = select(func.sum(TurnRecord.cost_usd)).where(col(TurnRecord.job_id) == job_id)
             return cost.scalar_subquery()
         if sort == JobSort.RATING:
-            score = select(func.avg(EvaluationScoreRecord.score)).where(
-                col(EvaluationScoreRecord.evaluation_id) == col(EvaluationRecord.id)
-            )
-            rating = select(func.avg(score.scalar_subquery())).where(
-                col(EvaluationRecord.job_id) == job_id
-            )
+            rating = select(Store._rating()).where(col(EvaluationRecord.job_id) == job_id)
             if rating_kind is not None:
                 rating = rating.where(col(EvaluationRecord.kind) == rating_kind)
             return rating.scalar_subquery()
@@ -996,7 +992,6 @@ class Store:
         sort: JobSort = JobSort.CREATED,
         descending: bool = True,
         rating_kind: str | None = None,
-        activity_unsaved: bool = False,
         limit: int | None = None,
         offset: int = 0,
         **filters: Unpack[JobFilters],
@@ -1005,8 +1000,7 @@ class Store:
 
         Sorting by rating averages only evaluations of `rating_kind`, if given. Sorting by engine
         time or human wait uses `saved_activity`, and puts jobs without it last.
-        `activity_unsaved` selects the jobs without `saved_activity`. The rows omit `input_json`,
-        which can be large.
+        The rows omit `input_json`, which can be large.
         """
         if offset < 0:
             raise ValueError(f"offset must be >= 0, got {offset}")
@@ -1023,9 +1017,6 @@ class Store:
                 job_id.desc() if descending else job_id.asc(),
             )
         )
-        if activity_unsaved:
-            saved = select(JobActivityRecord.job_id).where(col(JobActivityRecord.job_id) == job_id)
-            stmt = stmt.where(~saved.exists())
         warning_counts: dict[UUID, int] = {}
         cost_totals: dict[UUID, float | None] = {}
         with self._read_session() as session:
@@ -1755,6 +1746,20 @@ class Store:
             if added:
                 session.commit()
 
+    def missing_activity(self, **filters: Unpack[JobFilters]) -> list[tuple[UUID, Phase, str]]:
+        """Catch-up needs only the end of each timeline, not summaries, warnings or costs."""
+        filters["ended"] = True
+        stmt = select(JobRecord.job_id, JobRecord.desired_state, JobRecord.ended_at).where(
+            *self._job_conditions(**filters),
+            col(JobRecord.job_id).not_in(select(JobActivityRecord.job_id)),
+        )
+        with self._read_session() as session:
+            return [
+                (jid, ended_phase(DesiredState(state)), end)
+                for jid, state, end in session.exec(stmt)
+                if end is not None
+            ]
+
     def saved_activity(self, job_ids: Sequence[UUID]) -> dict[UUID, JobActivity]:
         """Return the saved activity of ended jobs, omitting jobs that have none yet."""
         result: dict[UUID, JobActivity] = {}
@@ -1794,7 +1799,7 @@ class Store:
             .group_by(abandoned)
         )
         # Selecting IDs first lets SQLite use an index instead of reading every wide job row.
-        abandoned_ids = select(job_id).where(*scope, abandoned).correlate(None)
+        in_scope = select(job_id).where(*scope).correlate(None)
         # An unreadable summary loses only its own job's flags.
         summary = col(JobRecord.checkpoint_summary_json)
         stat = func.json_each(
@@ -1804,15 +1809,19 @@ class Store:
             select(stat.c.key, func.count())
             .select_from(JobRecord)
             .join(stat, true())
-            .where(job_id.in_(abandoned_ids), stat.c.type == "true")
+            .where(job_id.in_(in_scope.where(abandoned)), stat.c.type == "true")
             .group_by(stat.c.key)
         )
         # A join would let SQLite read every turn and rating before checking its job.
-        in_scope = select(job_id).where(*scope).correlate(None)
         cost_stmt = select(func.sum(TurnRecord.cost_usd)).where(
             col(TurnRecord.job_id).in_(in_scope)
         )
-        jobs = self._job_ratings(col(EvaluationRecord.job_id).in_(in_scope))
+        jobs = (
+            select(EvaluationRecord.kind, self._rating().label("score"))
+            .where(col(EvaluationRecord.job_id).in_(in_scope))
+            .group_by(col(EvaluationRecord.job_id), col(EvaluationRecord.kind))
+            .subquery()
+        )
         average_stmt = select(jobs.c.kind, func.avg(jobs.c.score), func.count()).group_by(
             jobs.c.kind
         )
@@ -1836,32 +1845,27 @@ class Store:
             )
 
     @staticmethod
-    def _job_ratings(*conditions: ColumnElement[bool]) -> Subquery:
-        """Average each job's matching ratings by kind, weighting every rater equally."""
-        rating = EvaluationRecord
-        ratings_stmt = (
-            select(rating.job_id, rating.kind, func.avg(EvaluationScoreRecord.score).label("score"))
-            .join(EvaluationScoreRecord)
-            .where(*conditions)
-            .group_by(col(rating.id))
+    def _rating() -> ColumnElement[float]:
+        """Average each evaluation's scores first so each rater has equal weight."""
+        score = select(func.avg(EvaluationScoreRecord.score)).where(
+            col(EvaluationScoreRecord.evaluation_id) == col(EvaluationRecord.id)
         )
-        ratings = ratings_stmt.subquery()
-        return (
-            select(ratings.c.job_id, ratings.c.kind, func.avg(ratings.c.score).label("score"))
-            .group_by(ratings.c.job_id, ratings.c.kind)
-            .subquery()
-        )
+        return func.avg(score.scalar_subquery())
 
     def average_ratings(self, kind: str, **filters: Unpack[JobFilters]) -> dict[UUID, float]:
         """Average the `kind` ratings that each matching job had by `as_of`."""
-        in_scope = select(JobRecord.job_id).where(*self._job_conditions(**filters))
-        ratings = self._job_ratings(
-            col(EvaluationRecord.kind) == kind,
-            col(EvaluationRecord.job_id).in_(in_scope),
-            *self._before(EvaluationRecord.created_at, filters.get("as_of")),
+        job_id = col(EvaluationRecord.job_id)
+        stmt = (
+            select(job_id, self._rating())
+            .where(
+                col(EvaluationRecord.kind) == kind,
+                job_id.in_(select(JobRecord.job_id).where(*self._job_conditions(**filters))),
+                *self._before(EvaluationRecord.created_at, filters.get("as_of")),
+            )
+            .group_by(job_id)
         )
         with self._read_session() as session:
-            return dict(session.exec(select(ratings.c.job_id, ratings.c.score)).all())
+            return dict(session.exec(stmt).all())
 
     def list_evaluations(self, job_ids: Sequence[UUID]) -> dict[UUID, list[EvaluationStats]]:
         """Load ratings and scores together, below SQLite's host parameter limit."""

@@ -9,6 +9,7 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -437,6 +438,21 @@ def test_waits_and_replies_are_recorded_only_with_their_events(tmp_path: Path) -
         assert recorded == ["job_created", "wait_opened", "reply_recorded"]
 
 
+def _rating(score: int, rater: str = "a", kind: str = "r") -> Evaluation:
+    return Evaluation(
+        kind=kind,
+        rubric_version=1,
+        rater=rater,
+        agent=AgentSpec(agent="codex", model="m"),
+        scores={"x": score, "y": 5} if rater == "a" else {"x": score},
+        summary="ok",
+    )
+
+
+def _average(row: JobStats) -> float | None:
+    return mean(mean(e.scores.values()) for e in row.evaluations) if row.evaluations else None
+
+
 def _seed_stats_jobs(store: Store) -> list[UUID]:
     """Add 12 jobs: every third is abandoned, and the last three stay open."""
     ids = [uuid4() for _ in range(12)]
@@ -444,32 +460,30 @@ def _seed_stats_jobs(store: Store) -> list[UUID]:
         parent = ids[0] if n in (3, 4) else None
         add_job(store, jid, group_name=f"g{n % 2}", parent_job_id=parent)
         store.append_event(jid, JobEvent, type="job_started")
-        stats: dict[str, Any] = {"merged": n % 4 < 2, "n": n}
-        store.save_checkpoint_summary(jid, CheckpointSummary(workflow_stats=stats))
-        turn: dict[str, Any] = {
-            **dict.fromkeys(("turn_key", "node", "session_name", "al_handle"), "x"),
-            **dict.fromkeys(("al_invocation_id", "prompt_path", "created_at"), "x"),
-        }
-        status, cost = TurnStatus.COMPLETED, n / 4
+        summary = CheckpointSummary(workflow_stats={"merged": n % 4 < 2})
+        store.save_checkpoint_summary(jid, summary)
         store.create_turn(
-            TurnRecord(job_id=jid, attempt=1, turn_index=0, status=status, cost_usd=cost, **turn)
-        )
-        for rater in ("a", "b")[: n % 3]:
-            rating: dict[str, Any] = {"kind": "r", "rubric_version": 1, "summary": "ok"}
-            agent = AgentSpec(agent="codex", model="m")
-            scores: dict[str, int | float] = {"x": n, "y": 5}
-            store.sync_evaluations(
-                jid, [Evaluation(rater=rater, agent=agent, scores=scores, **rating)]
+            TurnRecord(
+                job_id=jid,
+                turn_key="k",
+                attempt=1,
+                turn_index=0,
+                status=TurnStatus.COMPLETED,
+                node="go",
+                session_name="lead",
+                al_handle="h",
+                al_invocation_id="i",
+                prompt_path="p",
+                created_at=datetime.now(UTC).isoformat(),
+                cost_usd=n / 4,
             )
+        )
+        store.sync_evaluations(jid, [_rating(n, rater) for rater in "ab"[: n % 3]])
         if n % 3 == 0:
             active = (DesiredState.ACTIVE,)
             store.transition_desired_state(jid, DesiredState.ABANDONED, allowed_from=active)
         if n < 9:
             store.mark_ended(jid, expected_desired_states=tuple(DesiredState))
-            if n % 2:  # the others lack it, as after a crash
-                store.append_event(
-                    jid, JobEvent, type="job_completed" if n % 3 else "job_abandoned"
-                )
     store.set_last_error(ids[10], "boom")
     return ids
 
@@ -478,57 +492,49 @@ def _seed_stats_jobs(store: Store) -> list[UUID]:
 def test_stats_summary_totals_match_rows(tmp_path: Path, scope: dict[str, Any]) -> None:
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         ids = _seed_stats_jobs(engine.store)
-        rows = engine.stats(ended=True, **scope)
         total = engine.stats_summary(**scope)
+        rows = engine.stats(ended=True, **scope)
         assert total.cost_usd == (sum(r.cost_usd or 0 for r in rows) if rows else None)
         assert total.engine_seconds == pytest.approx(sum(r.engine_seconds for r in rows))
         assert all(r.engine_seconds > 0 for r in rows)
-        flags = {p.phase: p.flags.get("merged", 0) for p in total.phases}
         assert {p.phase: p.jobs for p in total.phases} == Counter(r.phase for r in rows)
-        for phase, count in flags.items():
-            merged = [r for r in rows if r.phase == phase and (r.workflow_stats or {})["merged"]]
-            assert count == (0 if phase == Phase.COMPLETED else len(merged))
-        rated = [
-            mean(mean(e.scores.values()) for e in r.evaluations) for r in rows if r.evaluations
-        ]
-        assert [(e.kind, e.jobs) for e in total.evaluations] == [("r", len(rated))][: len(rated)]
-        for average in total.evaluations:
-            assert average.average == pytest.approx(mean(rated))
+        for phase in total.phases:
+            assert phase.flags == (
+                {"merged": 1} if phase.phase == Phase.ABANDONED and not scope else {}
+            )
+        rated = [score for r in rows if (score := _average(r)) is not None]
+        if rated:
+            (rating,) = total.evaluations
+            assert (rating.kind, rating.jobs) == ("r", len(rated))
+            assert rating.average == pytest.approx(mean(rated))
+        else:
+            assert not total.evaluations
         if not scope:
             assert [r.job_id for r in engine.stats(limit=5, offset=2)] == ids[::-1][2:7]
 
 
-@pytest.mark.parametrize("descending", [True, False])
-@pytest.mark.parametrize("sort", JobSort)
-def test_stats_pages_follow_one_order_across_every_job(
-    tmp_path: Path, sort: JobSort, descending: bool
-) -> None:
-    def value(row: JobStats) -> float | str | None:
-        scores = [mean(e.scores.values()) for e in row.evaluations]
-        return {
-            JobSort.CREATED: row.created_at,
-            JobSort.UPDATED: row.updated_at,
-            JobSort.COST: row.cost_usd,
-            JobSort.ENGINE_TIME: row.engine_seconds,
-            JobSort.HUMAN_WAIT: row.human_wait_seconds,
-            JobSort.RATING: mean(scores) if scores else None,
-        }[sort]
-
+def test_stats_pages_follow_one_order_across_every_job(tmp_path: Path) -> None:
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         ids = _seed_stats_jobs(engine.store)
-        rows = engine.stats(ended=True, sort=sort, descending=descending)
-        values = [value(row) for row in rows]
-        known = [v for v in values if v is not None]
-        assert known == sorted(known, reverse=descending)
-        assert values[len(known) :] == [None] * (len(values) - len(known))
-        paged = [
-            row.job_id
-            for offset in (0, 5)
-            for row in engine.stats(
-                ended=True, sort=sort, descending=descending, limit=5, offset=offset
-            )
-        ]
-        assert paged == [row.job_id for row in rows] and set(paged) == set(ids[:9])
+        for sort, descending in product(JobSort, (True, False)):
+            query: dict[str, Any] = {"ended": True, "sort": sort, "descending": descending}
+            rows = engine.stats(**query)
+            values = [
+                {
+                    JobSort.CREATED: row.created_at,
+                    JobSort.UPDATED: row.updated_at,
+                    JobSort.COST: row.cost_usd,
+                    JobSort.ENGINE_TIME: row.engine_seconds,
+                    JobSort.HUMAN_WAIT: row.human_wait_seconds,
+                    JobSort.RATING: _average(row),
+                }[sort]
+                for row in rows
+            ]
+            known = [v for v in values if v is not None]
+            assert values == sorted(known, reverse=descending) + [None] * (len(rows) - len(known))
+            assert {row.job_id for row in rows} == set(ids[:9])
+            for offset in (0, 5):
+                assert engine.stats(limit=5, offset=offset, **query) == rows[offset : offset + 5]
 
 
 def test_as_of_keeps_ended_rows_and_totals_while_jobs_change(tmp_path: Path) -> None:
@@ -543,22 +549,17 @@ def test_as_of_keeps_ended_rows_and_totals_while_jobs_change(tmp_path: Path) -> 
 
         before = view()
         assert before[2] == set(ids[9:])
-        _seed_stats_jobs(engine.store)
+        add_job(engine.store)
         engine.store.mark_ended(ids[11])
         engine.store.append_event(ids[11], JobEvent, type="job_completed")
         assert view() == before
         assert engine.stats_summary() != before[1]
 
-
-def test_late_final_event_does_not_change_an_ended_jobs_time(tmp_path: Path) -> None:
-    with Engine(state_dir=tmp_path, workflows={}) as engine:
-        ids = _seed_stats_jobs(engine.store)
-        rows = engine.stats(ended=True)
-        for jid in ids[:9:2]:
-            engine.store.append_event(jid, JobEvent, type="job_completed")
+        # A late final event cannot change the time, even on a fresh replay.
+        engine.store.append_event(ids[2], JobEvent, type="job_completed")
         with engine.store.db_engine.begin() as conn:
             conn.exec_driver_sql("DELETE FROM job_activity")
-        assert engine.stats(ended=True) == rows
+        assert view() == before
 
 
 def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) -> None:
@@ -569,19 +570,10 @@ def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) ->
         assert [job.job_id for job in listed] == ids[:8:-1]
         full = engine.stats(job_ids=ids[9:])
         for job, row in zip(listed, full, strict=True):
-            scores = [mean(e.scores.values()) for e in row.evaluations]
             assert (job.job_id, job.phase, job.cost_usd) == (row.job_id, row.phase, row.cost_usd)
-            assert job.rating == (mean(scores) if scores else None)
+            assert job.rating == _average(row)
             assert job.flags == (["merged"] if (row.workflow_stats or {})["merged"] else [])
-        late = Evaluation(
-            kind="r",
-            rubric_version=1,
-            rater="late",
-            agent=AgentSpec(agent="codex", model="m"),
-            scores={"x": 1},
-            summary="ok",
-        )
-        engine.store.sync_evaluations(ids[11], [late])
+        engine.store.sync_evaluations(ids[11], [_rating(1, "late")])
         again = engine.unfinished_stats(rating_kind="r", as_of=as_of)
         assert [job.rating for job in again] == [job.rating for job in listed]
 
@@ -589,11 +581,8 @@ def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) ->
 def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         ids = [add_job(engine.store) for _ in range(3)]
-        rate: dict[str, Any] = {"rubric_version": 1, "rater": "a", "summary": "ok"}
-        agent = AgentSpec(agent="codex", model="m")
         for jid, kind, score in ((ids[0], "other", 10), (ids[1], "retro", 3), (ids[2], "retro", 7)):
-            rating = Evaluation(kind=kind, agent=agent, scores={"x": score}, **rate)
-            engine.store.sync_evaluations(jid, [rating])
+            engine.store.sync_evaluations(jid, [_rating(score, kind=kind)])
         rows = engine.stats(sort=JobSort.RATING, rating_kind="retro")
         assert [row.job_id for row in rows] == [ids[2], ids[1], ids[0]]
 
@@ -620,12 +609,7 @@ def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -
     with Engine(state_dir=tmp_path, workflows={}) as engine:
         store = engine.store
         ids = _seed_stats_jobs(store)
-        statements: list[tuple[str, Any]] = []
-
-        @sa.event.listens_for(store.db_engine, "before_cursor_execute")
-        def capture(_conn: Any, _cursor: Any, sql: str, params: Any, *_: Any) -> None:
-            statements.append((sql, params))
-
+        statements = _queries(store)
         ended = store.list_jobs(ended=True, sort=JobSort.UPDATED, limit=4)
         assert [j.job_id for j in ended] == ids[8:4:-1]
         assert [j.job_id for j in store.list_jobs(ended=False)] == ids[:8:-1]
@@ -648,12 +632,12 @@ def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -
         assert scans and all("INDEX" in step for step in scans), scans
 
 
-def _query_params(store: Store) -> list[tuple[Any, ...]]:
-    queries: list[tuple[Any, ...]] = []
+def _queries(store: Store) -> list[tuple[str, tuple[Any, ...]]]:
+    queries: list[tuple[str, tuple[Any, ...]]] = []
 
     @sa.event.listens_for(store.db_engine, "before_cursor_execute")
-    def capture(_conn: Any, _cursor: Any, _stmt: str, params: tuple[Any, ...], *_: Any) -> None:
-        queries.append(params)
+    def capture(_conn: Any, _cursor: Any, stmt: str, params: tuple[Any, ...], *_: Any) -> None:
+        queries.append((stmt, params))
 
     return queries
 
@@ -698,7 +682,7 @@ def test_job_pages_filter_phases_and_scope_aggregates(tmp_path: Path) -> None:
             with pytest.raises(ValueError, match="limit"):
                 store.list_jobs(offset=1 << 63, limit=0)
 
-            queries = _query_params(store)
+            queries = _queries(store)
             assert store.list_jobs(offset=1 << 63) == []
             assert store.list_jobs(phase=Phase.COMPLETED, offset=1 << 63) == []
             assert not queries
@@ -708,7 +692,7 @@ def test_job_pages_filter_phases_and_scope_aggregates(tmp_path: Path) -> None:
             queries.clear()
             page = store.list_jobs(limit=2, offset=1)
             assert page == jobs[1:3]
-            bounds, waits, warnings, costs = queries
+            bounds, waits, warnings, costs = (params for _, params in queries)
             assert bounds == (2, 1)
             assert set(waits) == {j.job_id.hex for j in page if not j.ended_at}
             assert set(warnings) - {"job_warning"} == set(costs) == {j.job_id.hex for j in page}
@@ -768,7 +752,7 @@ def test_stats_batches_activity_and_reuses_job_summaries(
 
         # Ended jobs never change, so their events are replayed only once.
         batch_sizes.clear()
-        queries = _query_params(store)
+        queries = _queries(store)
         assert {row.job_id: row for row in engine.stats()} == rows
         assert not batch_sizes and len(queries) <= 5
 

@@ -232,6 +232,10 @@ class CheckResult(BaseModel):
     issues: list[CompatibilityIssue] = Field(default_factory=list)
 
 
+def ended_phase(desired_state: DesiredState) -> Phase:
+    return Phase.ABANDONED if desired_state == DesiredState.ABANDONED else Phase.COMPLETED
+
+
 def derive_phase(
     *,
     ended_at: str | None,
@@ -242,7 +246,7 @@ def derive_phase(
 ) -> Phase:
     """Derive canonical job phase strictly from persisted SQLite fields and lock state."""
     if ended_at is not None:
-        return Phase.ABANDONED if desired_state == DesiredState.ABANDONED else Phase.COMPLETED
+        return ended_phase(desired_state)
     if desired_state == DesiredState.ABANDONED:
         return Phase.ABANDONING
     if running:

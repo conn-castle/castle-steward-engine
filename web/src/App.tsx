@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { fetchEndedJobs, fetchJobArtifact } from "./api";
 import { JobDetailPane } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
@@ -27,7 +27,6 @@ import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
   EMPTY_DRAFT,
   type GroupTab,
-  type JobWithDevice,
   type ModalState,
   type SortBy,
   type ViewFilterState,
@@ -61,7 +60,6 @@ export function App() {
   const [submittingModal, setSubmittingModal] = useState(false);
 
   const viewRef = useRef<ViewFilterState>(INITIAL_VIEW);
-  const historyRef = useRef<{ view: ViewFilterState; jobs: JobWithDevice[] }>({ view: INITIAL_VIEW, jobs: [] });
   const artifactReqRef = useRef<symbol | null>(null);
 
   const updateView = (patch: Partial<ViewFilterState>) => {
@@ -83,21 +81,8 @@ export function App() {
     onEscape: () => setModalState(null),
     onVisible: devicesState.checkLocalHealth,
   });
-  const jobState = useJobSelection({
-    devices: devicesState,
-    shell,
-    viewRef,
-    listJobs: (next) => {
-      if (historyList(next)) return historyRef.current.view === next ? historyRef.current.jobs : [];
-      const current = devicesState.getDevices();
-      return listOpenJobs(current, buildOldestWaitMap(current, next.deviceFilter), next);
-    },
-    onFallbackScope: (scope) => updateView({ scope }),
-  });
-
   const { devices, bootError } = devicesState;
   const { statsOpen, setStatsOpen } = shell;
-  const { selection, drafts } = jobState;
 
   const activeDevices = useMemo(
     () => getActiveDevices(devices, view.deviceFilter),
@@ -112,31 +97,31 @@ export function App() {
     [devices, view.deviceFilter],
   );
   const search = useDebounced(view.search);
-  const ended = historyList({ ...view, search });
+  const { ended, query, compare } = historyList({ ...view, search });
   const historyDevices = activeDevices.filter(isOnline);
   const historyPages = usePages({
     sources: historyDevices.map((device) => ({
-      id: device.id,
       device,
-      fetchPage: (request) => fetchEndedJobs(device.baseUrl, ended!.query, request),
+      fetchPage: (request) => fetchEndedJobs(device.baseUrl, query, request),
     })),
-    scope: ended && (ended.query.group ?? ""),
-    query: JSON.stringify(ended?.query),
+    scope: ended ? query.group ?? "" : null,
+    query,
     version: historyDevices.map((d) => countEnded([d])).join(),
-    compare: (a, b) => ended!.compare(a, b),
+    compare,
   });
-  const { rows: historyRows, loading: historyLoading } = historyPages;
-  const openJobs = useMemo(() => listOpenJobs(devices, waitMap, view), [devices, waitMap, view]);
-  const openPages = useLocalPages(openJobs, JSON.stringify(view));
-  const historyJobs = useMemo(
-    () => historyRows.map(({ device, row }) => ({ ...row, _device: device })),
-    [historyRows],
+  const openJobs = useMemo(
+    () => ended ? [] : listOpenJobs(pool, waitMap, view),
+    [pool, waitMap, view, ended],
   );
-  // Only a loaded page may choose which job to open.
-  historyRef.current = { view, jobs: ended && !historyLoading ? historyJobs : [] };
-  useEffect(() => {
-    if (historyRows.length > 0 && !historyLoading) void jobState.maybeAutoSelect();
-  }, [historyRows, historyLoading]);
+  const openPages = useLocalPages(openJobs, JSON.stringify(view));
+  const jobState = useJobSelection({
+    devices: devicesState,
+    shell,
+    viewRef,
+    historyJobs: ended && !historyPages.loading ? historyPages.rows : null,
+    onFallbackScope: (scope) => updateView({ scope }),
+  });
+  const { selection, drafts } = jobState;
   const selectedDevice = devices.find((d) => d.id === selection.deviceId) || null;
   const filteredDevice = view.deviceFilter
     ? devices.find((d) => d.id === view.deviceFilter) || null
@@ -470,14 +455,13 @@ export function App() {
         />
 
         <JobList
-          jobs={ended ? historyJobs : openPages.rows}
           waitMap={waitMap}
           scope={view.scope}
           groupTab={view.groupTab}
           sortBy={view.sortBy}
           search={view.search}
           filteredDevice={filteredDevice}
-          isHistory={ended !== null}
+          isHistory={ended}
           pages={ended ? historyPages : openPages}
           selectedDeviceId={selection.deviceId}
           selectedJobId={selection.jobId}

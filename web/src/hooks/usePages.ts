@@ -19,18 +19,17 @@ export interface Pages<T> extends LoadedPage<T> {
   goTo: (page: number) => void;
 }
 
-export type DeviceRow<T> = { device: DeviceInfo; row: T };
+type DeviceRow<T> = T & { _device: DeviceInfo };
 
 /** One sorted list that pages take rows from. */
 export interface PageSource<T> {
-  id: string;
   device: DeviceInfo;
   fetchPage: (request: PageRequest) => Promise<ServerPage<T>>;
 }
 
 /** Where a later page starts in each source, leaving out any source an earlier page is missing. */
-interface PageStart {
-  sources: Map<string, { offset: number; asOf: string }>;
+interface PageStart<T> {
+  sources: (PageSource<T> & { offset: number; asOf: string; total: number })[];
   errors: string[];
 }
 
@@ -44,13 +43,13 @@ export const compareBy =
     const [x, y] = [value(a), value(b)];
     if (x === null || y === null) return Number(x === null) - Number(y === null);
     if (x === y) return 0;
-    return x < y === descending ? 1 : -1;
+    return (x < y) === descending ? 1 : -1;
   };
 
 /** Messages for the devices whose request failed. */
-export const loadErrors = (results: PromiseSettledResult<unknown>[], devices: DeviceInfo[]) =>
+export const loadErrors = (results: PromiseSettledResult<unknown>[], sources: { device: DeviceInfo }[]) =>
   results.flatMap((res, n) =>
-    res.status === "rejected" ? [`Could not load jobs from ${devices[n].name}: ${errorText(res.reason)}`] : [],
+    res.status === "rejected" ? [`Could not load jobs from ${sources[n].device.name}: ${errorText(res.reason)}`] : [],
   );
 
 /** `value` once it has stopped changing briefly, so typing does not send a request per key. */
@@ -63,13 +62,19 @@ export function useDebounced<T>(value: T): T {
   return settled;
 }
 
-/** Pages through rows that are already in memory. Changing `query` returns to the first page. */
-export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
+function usePage(query: string) {
   const [requested, setRequested] = useState({ query, page: 0 });
-  if (requested.query !== query) setRequested({ query, page: 0 });
+  const goTo = (page: number) => setRequested({ query, page });
+  if (requested.query !== query) goTo(0);
+  return { page: requested.page, goTo };
+}
+
+/** Pages through rows that are already in memory. */
+export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
+  const { page: requested, goTo } = usePage(query);
   // The list can shrink while a later page is open.
   const last = Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1);
-  const page = requested.query === query ? Math.min(requested.page, last) : 0;
+  const page = Math.min(requested, last);
   return {
     id: `${query}:${page}`,
     page,
@@ -78,7 +83,7 @@ export function useLocalPages<T>(rows: T[], query: string): Pages<T> {
     hasMore: page < last,
     errors: [],
     loading: false,
-    goTo: (next) => setRequested({ query, page: next }),
+    goTo,
   };
 }
 
@@ -98,76 +103,58 @@ export function usePages<T>({
   /** What the list covers. Changing it clears the rows, and `null` turns paging off. */
   scope: string | null;
   /** Search and sort order. Changing it returns to the first page. */
-  query: string;
+  query: object;
   /** Changing it reloads the first page if that is open. */
   version?: string;
   compare: (a: T, b: T) => number;
 }): Pages<DeviceRow<T>> {
-  const scopeKey = scope === null ? null : JSON.stringify([scope, sources.map((s) => s.id)]);
-  const listKey = `${scopeKey}:${query}`;
-  const [requested, setRequested] = useState({ listKey, page: 0 });
-  // Reset now, so returning to an earlier search or order starts at its first page again.
-  if (requested.listKey !== listKey) setRequested({ listKey, page: 0 });
-  const page = requested.listKey === listKey ? requested.page : 0;
-  const id = `${listKey}:${page}`;
+  const scopeKey = scope === null ? null : JSON.stringify([scope, sources.map((s) => s.device.id)]);
+  const key = JSON.stringify([scopeKey, query]);
+  const { page, goTo } = usePage(key);
+  const id = `${key}:${page}`;
   const [loaded, setLoaded] = useState<(LoadedPage<DeviceRow<T>> & { scope: string }) | null>(null);
-  const startsRef = useRef<{ listKey: string; pages: PageStart[] }>({ listKey, pages: [] });
+  const continuations = useRef<PageStart<T>[]>([]);
   const reloadKey = page === 0 ? version : "";
-  const latestRef = useRef({ sources, compare });
-  latestRef.current = { sources, compare };
 
+  // The keys describe the sources and ordering. Live updates replace device objects.
   useEffect(() => {
     if (scopeKey === null) return;
-    if (startsRef.current.listKey !== listKey) startsRef.current = { listKey, pages: [] };
-    const { pages } = startsRef.current;
-    const start = page > 0 ? pages[page] : null;
     const controller = new AbortController();
-    const { compare } = latestRef.current;
-    const sources = latestRef.current.sources.filter((s) => !start || start.sources.has(s.id));
-    const startOf = (id: string) => start?.sources.get(id) ?? { offset: 0, asOf: null };
+    const start = continuations.current[page - 1];
+    const active = start?.sources ?? sources.map((source) => ({ ...source, offset: 0, asOf: null }));
     void Promise.allSettled(
-      sources.map((source) =>
-        source.fetchPage({ ...startOf(source.id), limit: PAGE_SIZE, signal: controller.signal }),
+      active.map(({ fetchPage, offset, asOf }) =>
+        fetchPage({ offset, asOf, limit: PAGE_SIZE, signal: controller.signal }),
       ),
     ).then((results) => {
       if (controller.signal.aborted) return;
-      const served = results.flatMap((res, n) => {
-        if (res.status === "rejected") return [];
-        const { id, device } = sources[n];
-        return [{ ...res.value, id, rows: res.value.rows.map((row) => ({ device, row })), taken: 0 }];
+      const errors = [...(start?.errors ?? []), ...loadErrors(results, active)];
+      const next: PageStart<T>["sources"] = [];
+      const candidates = results.flatMap((result, i) => {
+        if (result.status === "rejected") return [];
+        const { total, asOf, rows } = result.value;
+        const source = { ...active[i], total, asOf };
+        next.push(source);
+        return rows.map((row) => ({ row, source }));
       });
-      const rows: DeviceRow<T>[] = [];
-      while (rows.length < PAGE_SIZE) {
-        const ready = served.filter((q) => q.taken < q.rows.length);
-        if (ready.length === 0) break;
-        const next = ready.reduce((a, b) =>
-          compare(b.rows[b.taken].row, a.rows[a.taken].row) < 0 ? b : a,
-        );
-        rows.push(next.rows[next.taken++]);
-      }
-      const errors = [...(start?.errors ?? []), ...loadErrors(results, sources.map((s) => s.device))];
-      const next = served.map(({ id, taken, asOf, total }) => (
-        { id, offset: startOf(id).offset + taken, asOf, total }
-      ));
-      pages[page + 1] = { sources: new Map(next.map((s) => [s.id, s])), errors };
+      // Stable sort preserves server order on ties. Only advance past rows we actually show.
+      candidates.sort((a, b) => compare(a.row, b.row));
+      const rows = candidates.slice(0, PAGE_SIZE).map(({ row, source }) => {
+        source.offset++;
+        return { ...row, _device: source.device };
+      });
+      continuations.current.length = page;
+      continuations.current.push({ sources: next, errors });
       setLoaded({
-        id,
-        scope: scopeKey,
-        page,
-        rows,
+        id, scope: scopeKey, page, rows, errors,
         total: next.reduce((sum, s) => sum + s.total, 0),
         hasMore: next.some((s) => s.offset < s.total),
-        errors,
       });
     });
     return () => controller.abort();
-  }, [scopeKey, listKey, id, page, reloadKey]);
+  }, [scopeKey, id, page, reloadKey]);
 
   const shown =
     loaded?.scope === scopeKey ? loaded : { id, page, rows: [], total: 0, hasMore: false, errors: [] };
-  return {
-    ...shown,
-    loading: scopeKey !== null && loaded?.id !== id,
-    goTo: (next) => setRequested({ listKey, page: next }),
-  };
+  return { ...shown, loading: scopeKey !== null && loaded?.id !== id, goTo };
 }

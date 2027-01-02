@@ -7,7 +7,7 @@ import { App } from "../App";
 import { StatsPane } from "../components/StatsPane";
 import { TERMINAL } from "../format";
 import { getDetailScrollContainer } from "../components/Timeline";
-import type { JobStats, Phase, StatsSummary, UnfinishedStats } from "../types";
+import type { JobStats, Phase, StatsSummary } from "../types";
 import { makeWaitJob, makeLocalDevice, jobSummaryDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
 
@@ -17,17 +17,20 @@ const noTotals: StatsSummary = {
 
 const unfinished = (jobs: JobStats[], as_of: string, ratings: Record<string, number> = {}) =>
   jsonResponse({
-    jobs: jobs.map((job): UnfinishedStats => ({
-      job_id: job.job_id, workflow: job.workflow, group: job.group, title: job.title ?? null,
-      phase: job.phase, created_at: job.created_at, cost_usd: job.cost_usd ?? null,
-      engine_seconds: job.engine_seconds, human_wait_seconds: job.human_wait_seconds,
-      planned_wait_count: job.planned_wait_count, escalation_wait_count: job.escalation_wait_count,
-      rating: ratings[job.job_id] ?? null, flags: job.workflow_stats?.pr_merged ? ["pr_merged"] : [],
+    jobs: jobs.map(({ evaluations, workflow_stats, ...job }) => ({
+      ...job,
+      rating: ratings[job.job_id] ?? null, flags: workflow_stats?.pr_merged ? ["pr_merged"] : [],
     })),
     as_of,
   });
 
 describe("Statistics pane", () => {
+  const row = (job_id: string, cost_usd: number | null, ended_at: string | null = "2026-01-01T00:00:01Z"): JobStats => ({
+    ...makeWaitJob(), job_id, title: job_id, cost_usd, evaluations: [], workflow_stats: null,
+    ended_at, phase: ended_at ? "completed" : "running",
+    engine_seconds: 0, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0,
+  });
+  const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
   const counts = () => [...document.querySelectorAll(".stats-count")].map((c) => c.textContent);
   const rating = (model: string, n: number) => ({
     kind: "pr_retrospective", rubric_version: 1, rater: model + "_medium",
@@ -46,9 +49,7 @@ describe("Statistics pane", () => {
     { evaluations: [{ ...rating("astra", 8), scores: { value: "8" } }] },
   ])("isolates malformed peer evaluations ($evaluations)", async (bad) => {
     const localDevice = makeLocalDevice();
-    const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
-    const job = { ...jobSummaryDefaults, ...makeWaitJob(), title: "Local job", evaluations: [], workflow_stats: null,
-      engine_seconds: 5, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0 };
+    const job = row("Local job", null, null);
     vi.stubGlobal("fetch", async (url: string) => {
       const { origin, pathname, searchParams } = new URL(url, location.origin);
       if (pathname === "/api/stats/summary") return jsonResponse(noTotals);
@@ -63,12 +64,6 @@ describe("Statistics pane", () => {
   });
 
   it("pages, sorts and searches every job, loading full rows only for the open page", async () => {
-    const row = (job_id: string, cost_usd: number | null, ended_at: string | null = "2026-01-01T00:00:01Z"): JobStats => ({
-      ...jobSummaryDefaults, ...makeWaitJob(), job_id, title: job_id, cost_usd, evaluations: [], workflow_stats: null,
-      ended_at, phase: ended_at ? "completed" : "running",
-      engine_seconds: 0, human_wait_seconds: 0, planned_wait_count: 0, escalation_wait_count: 0,
-    });
-    const peer = { ...makeLocalDevice(), id: "remote", name: "Remote", baseUrl: "https://remote" };
     // Each server already returns its rows in the requested order, as of the requested time.
     const running = row("running", 97.5, null);
     const backlog = Array.from({ length: 1000 }, (_, n) => row(`open-${n}`, null, null));

@@ -11,7 +11,6 @@ const SCOPE_HEADINGS: Record<string, string> = {
 };
 
 export function JobList({
-  jobs,
   waitMap,
   scope,
   groupTab,
@@ -29,7 +28,6 @@ export function JobList({
   onSearch,
   onSelectJob,
 }: {
-  jobs: JobWithDevice[];
   waitMap: OldestWaitMap;
   scope: string;
   groupTab: GroupTab;
@@ -37,8 +35,7 @@ export function JobList({
   search: string;
   filteredDevice: DeviceInfo | null;
   isHistory: boolean;
-  /** The pages that `jobs` come from. */
-  pages: Pages<unknown>;
+  pages: Pages<JobWithDevice>;
   selectedDeviceId: string | null;
   selectedJobId: string | null;
   statsOpen: boolean;
@@ -69,56 +66,12 @@ export function JobList({
     };
   }, [sortOpen]);
 
+  const { rows: jobs } = pages;
   const sorts = (Object.keys(SORT_LABELS) as SortBy[]).filter((k) => !isHistory || k !== "wait_age");
   const sort = sorts.includes(sortBy) ? sortBy : "updated";
   const isGroup = scope.startsWith("group:");
   const baseHeading = SCOPE_HEADINGS[scope] || scope.slice(6);
   const heading = filteredDevice ? `${baseHeading} · ${filteredDevice.name}` : baseHeading;
-
-  const rows = jobs.map((job) => {
-    const key = `${job._device.id}:${job.job_id}`;
-    const wait = waitMap.get(key);
-    const badge = job.phase === "waiting" && wait?.badge;
-    const ageIso = wait ? new Date(wait.timestamp).toISOString() : job.updated_at;
-    const selected =
-      job._device.id === selectedDeviceId && job.job_id === selectedJobId;
-    return (
-      <a
-        key={key}
-        href={jobHash(job._device.id, job.job_id)}
-        className={`row-item ${selected ? "selected" : ""}`}
-        onClick={(e) => {
-          if (!isPlainLeftClick(e)) return;
-          e.preventDefault();
-          onSelectJob(job._device.id, job.job_id);
-        }}
-      >
-        <div className="row-top">
-          <span className="row-group">{job.group}</span>
-          <span className={`row-age ${wait ? "urgent" : ""}`}>
-            {formatAge(ageIso)}
-          </span>
-        </div>
-        <div className="row-title">{jobTitle(job)}</div>
-        <div className="row-meta">
-          <span className="row-meta-left">
-            {badge ? <WaitPill badge={badge} /> : <PhasePill phase={job.phase} />}
-            {job.warning_count > 0 && (
-              <span
-                className="warn-pill"
-                title={`${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}`}
-              >
-                <WarnIcon /> {job.warning_count}
-              </span>
-            )}
-          </span>
-          <span className="row-meta-right">
-            {job.workflow} · {shortId(job.job_id)}
-          </span>
-        </div>
-      </a>
-    );
-  });
 
   return (
     <section className="list-pane" aria-label="Job list">
@@ -195,12 +148,57 @@ export function JobList({
         <SearchBox label="Search jobs" value={search} onSearch={onSearch} />
       </div>
       <PagedList className="list-scroll" pages={pages}>
-        {rows.length > 0 || pages.loading || pages.errors.length > 0 ? (
-          rows
+        {jobs.length === 0 ? (
+          !pages.loading && !pages.errors.length && (
+            <div className="empty-list">
+              {search.trim() ? "No jobs match this search." : "No jobs in this view."}
+            </div>
+          )
         ) : (
-          <div className="empty-list">
-            {search.trim() ? "No jobs match this search." : "No jobs in this view."}
-          </div>
+          jobs.map((job) => {
+            const key = `${job._device.id}:${job.job_id}`;
+            const wait = waitMap.get(key);
+            const badge = job.phase === "waiting" && wait?.badge;
+            const ageIso = wait ? new Date(wait.timestamp).toISOString() : job.updated_at;
+            const selected =
+              job._device.id === selectedDeviceId && job.job_id === selectedJobId;
+            return (
+              <a
+                key={key}
+                href={jobHash(job._device.id, job.job_id)}
+                className={`row-item ${selected ? "selected" : ""}`}
+                onClick={(e) => {
+                  if (!isPlainLeftClick(e)) return;
+                  e.preventDefault();
+                  onSelectJob(job._device.id, job.job_id);
+                }}
+              >
+                <div className="row-top">
+                  <span className="row-group">{job.group}</span>
+                  <span className={`row-age ${wait ? "urgent" : ""}`}>
+                    {formatAge(ageIso)}
+                  </span>
+                </div>
+                <div className="row-title">{jobTitle(job)}</div>
+                <div className="row-meta">
+                  <span className="row-meta-left">
+                    {badge ? <WaitPill badge={badge} /> : <PhasePill phase={job.phase} />}
+                    {job.warning_count > 0 && (
+                      <span
+                        className="warn-pill"
+                        title={`${job.warning_count} warning${job.warning_count === 1 ? "" : "s"}`}
+                      >
+                        <WarnIcon /> {job.warning_count}
+                      </span>
+                    )}
+                  </span>
+                  <span className="row-meta-right">
+                    {job.workflow} · {shortId(job.job_id)}
+                  </span>
+                </div>
+              </a>
+            );
+          })
         )}
       </PagedList>
     </section>

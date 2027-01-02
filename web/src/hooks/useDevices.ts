@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   addDevice as apiAddDevice,
   type ApiError,
+  fetchAllJobs,
   fetchDeviceHealth,
   fetchDevices,
   fetchDeviceWorkflows,
   fetchGroups,
   fetchJobDetail,
-  fetchOpenJobs,
   fetchOpenWaits,
   removeDevice as apiRemoveDevice,
   subscribeDeviceEvents,
@@ -91,27 +91,24 @@ function upsertJob(dev: DeviceInfo, job: JobStatus, insert: boolean): DeviceInfo
   };
 }
 
-const SORTS = {
-  updated: { sort: "updated", descending: true },
-  created: { sort: "created", descending: true },
-  oldest: { sort: "created", descending: false },
-  cost: { sort: "cost", descending: true },
-} as const;
-
-const jobOrder = ({ sort, descending }: Pick<HistoryQuery, "sort" | "descending">) =>
-  compareBy<JobSummary>(
+/** Ended jobs never wait, so wait age falls back to the default history order. */
+function jobOrder(sortBy: ViewFilterState["sortBy"]) {
+  const sort = sortBy === "oldest" ? "created" : sortBy === "wait_age" ? "updated" : sortBy;
+  const descending = sortBy !== "oldest";
+  const compare = compareBy<JobSummary>(
     (job) => (sort === "cost" ? job.cost_usd : sort === "created" ? job.created_at : job.updated_at),
     descending,
   );
+  return { sort, descending, compare };
+}
 
-/** The server-paged list of ended jobs this view shows and its order, or `null` for open jobs. */
 export function historyList({ scope, groupTab, sortBy, search }: ViewFilterState) {
   const isGroup = scope.startsWith("group:");
-  if (scope !== "history" && !(isGroup && groupTab === "history")) return null;
-  // Ended jobs are not waiting, so that order falls back to the default.
-  const order = SORTS[sortBy === "wait_age" ? "updated" : sortBy];
-  const query: HistoryQuery = { group: isGroup ? scope.slice(6) : null, search: search.trim() || null, ...order };
-  return { query, compare: jobOrder(order) };
+  const ended = scope === "history" || (isGroup && groupTab === "history");
+  const { compare, ...order } = jobOrder(sortBy);
+  const group = isGroup ? scope.slice(6) : null;
+  const query: HistoryQuery = { group, search: search.trim() || null, ...order };
+  return { ended, query, compare };
 }
 
 /** Devices that can answer now. An offline device also shows as connecting during each retry. */
@@ -171,6 +168,7 @@ export function matchesSearch(
   job: Pick<JobSummary, "job_id" | "title" | "group" | "workflow">,
   search: string,
 ): boolean {
+  if (!search) return true;
   const fields = [job.title ?? "", job.group, job.workflow].map((text) => text.toLowerCase());
   const id = job.job_id.replaceAll("-", "");
   return search.toLowerCase().split(/\s+/).every((word) =>
@@ -179,16 +177,16 @@ export function matchesSearch(
 
 /** The jobs in a view of open jobs. */
 export function listOpenJobs(
-  devices: DeviceInfo[],
+  pool: JobWithDevice[],
   waitMap: OldestWaitMap,
   view: ViewFilterState,
 ): JobWithDevice[] {
   const waitingSince = (job: JobWithDevice) => waitMap.get(`${job._device.id}:${job.job_id}`)?.timestamp ?? null;
   const byWait = compareBy(waitingSince, false);
-  const order = jobOrder(SORTS[view.sortBy === "wait_age" ? "updated" : view.sortBy]);
-  return buildVisiblePool(devices, view.deviceFilter)
+  const { compare } = jobOrder(view.sortBy);
+  return pool
     .filter((job) => isInView(job, view) && matchesSearch(job, view.search))
-    .sort((a, b) => (view.sortBy === "wait_age" && byWait(a, b)) || order(a, b));
+    .sort((a, b) => (view.sortBy === "wait_age" && byWait(a, b)) || compare(a, b));
 }
 
 export function computeLivePill(
@@ -363,7 +361,7 @@ function createDeviceController(
     const rt = getRuntime(deviceId);
     const seq = ++nextSeq;
     const [jobs, openWaits, groups] = await Promise.all([
-      fetchOpenJobs(dev.baseUrl),
+      fetchAllJobs(dev.baseUrl, { ended: false }),
       fetchOpenWaits(dev.baseUrl),
       fetchGroups(dev.baseUrl),
       refreshHealth(dev),

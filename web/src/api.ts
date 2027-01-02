@@ -109,60 +109,43 @@ export interface ServerPage<T> {
   asOf: string;
 }
 
-/** The most rows the API returns at once. */
-export const MAX_PAGE_SIZE = 500;
+type Query = Record<string, string | number | boolean | null>;
 
-function withQuery(path: string, params: Record<string, string | number | boolean | null>): string {
-  const set = Object.entries(params).filter(([, value]) => value !== null);
-  const query = new URLSearchParams(set.map(([key, value]) => [key, String(value)])).toString();
-  return query ? `${path}?${query}` : path;
+function withQuery(path: string, params: Query): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== null) query.set(key, String(value));
+  }
+  return `${path}?${query}`;
 }
 
-async function fetchJobs(
-  baseUrl: string,
-  params: Parameters<typeof withQuery>[1],
-  { offset, limit, asOf }: Omit<PageRequest, "signal">,
-  signal?: AbortSignal,
-): Promise<ServerPage<JobSummary>> {
-  const path = withQuery("/api/jobs", { ...params, as_of: asOf, offset, limit });
-  const res = await api<JobsResponse>("GET", path, undefined, baseUrl, signal);
-  return { rows: res.jobs, total: res.total ?? 0, asOf: res.as_of };
+async function fetchJobs(baseUrl: string, query: Query, signal?: AbortSignal): Promise<ServerPage<JobSummary>> {
+  const res = await api<JobsResponse>("GET", withQuery("/api/jobs", query), undefined, baseUrl, signal);
+  if (res.total == null) throw new Error("Missing /api/jobs total");
+  return { rows: res.jobs, total: res.total, asOf: res.as_of };
 }
 
-/** Every matching job as of the first page, whose total lets the rest load together. */
-async function fetchAllJobs(
-  baseUrl: string,
-  params: Parameters<typeof withQuery>[1],
-): Promise<JobSummary[]> {
-  const limit = MAX_PAGE_SIZE;
-  const first = await fetchJobs(baseUrl, params, { offset: 0, limit, asOf: null });
-  const offsets: number[] = [];
-  for (let n = limit; n < first.total; n += limit) offsets.push(n);
-  const rest = await Promise.all(
-    offsets.map((offset) => fetchJobs(baseUrl, params, { offset, limit, asOf: first.asOf })),
-  );
-  return [first, ...rest].flatMap((page) => page.rows);
-}
-
-export async function fetchOpenJobs(baseUrl: string): Promise<JobSummary[]> {
-  const jobs = await fetchAllJobs(baseUrl, { ended: false });
+/** Load open or related jobs as of the first page, whose total lets the rest load together. */
+export async function fetchAllJobs(baseUrl: string, filter: { ended: false } | { related_to: string }) {
+  const limit = 500;
+  const first = await fetchJobs(baseUrl, { ...filter, limit, offset: 0 });
+  const rest = [];
+  for (let offset = limit; offset < first.total; offset += limit) {
+    rest.push(fetchJobs(baseUrl, { ...filter, limit, offset, as_of: first.asOf }));
+  }
+  const jobs = [first, ...await Promise.all(rest)].flatMap((page) => page.rows);
   // Later pages still list the jobs that have ended since the first one.
-  return jobs.filter((job) => !TERMINAL.has(job.phase));
+  return "ended" in filter ? jobs.filter((job) => !TERMINAL.has(job.phase)) : jobs;
 }
 
-export async function fetchEndedJobs(
+export function fetchEndedJobs(
   baseUrl: string,
   query: HistoryQuery,
-  page: PageRequest,
-): Promise<ServerPage<JobSummary>> {
+  { offset, limit, asOf, signal }: PageRequest,
+) {
   // A sleeping peer can look live while never answering. Do not let it hold up the others.
-  const limited = AbortSignal.any([page.signal, AbortSignal.timeout(5000)]);
-  return fetchJobs(baseUrl, { ended: true, ...query }, page, limited);
-}
-
-/** The job's parent and children. */
-export async function fetchRelatedJobs(baseUrl: string, jobId: string): Promise<JobSummary[]> {
-  return fetchAllJobs(baseUrl, { related_to: jobId });
+  const limited = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  return fetchJobs(baseUrl, { ended: true, ...query, offset, limit, as_of: asOf }, limited);
 }
 
 export async function fetchGroups(baseUrl: string): Promise<GroupSummary[]> {
@@ -309,7 +292,7 @@ export function openWaitReview(
 /** The evaluation kind that Statistics shows and sorts by. */
 export const RETROSPECTIVE = "pr_retrospective";
 
-export type StatsScope = { group: string | null; since: string | null; search: string | null };
+type StatsScope = { group: string | null; since: string | null; search: string | null };
 
 /** Totals for the jobs that had ended by `asOf`. */
 export function fetchStatsSummary(
@@ -322,7 +305,7 @@ export function fetchStatsSummary(
   return api("GET", path, undefined, baseUrl, signal);
 }
 
-async function fetchStats(
+export async function fetchStats(
   baseUrl: string,
   query: Partial<StatsScope & StatsOrder> & ({ ended: true } | { job_ids: string }),
   { signal, asOf, offset, limit }: PageRequest,
@@ -336,21 +319,14 @@ async function fetchStats(
   });
   const res = await api<StatsResponse>("GET", path, undefined, baseUrl, signal);
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
-  const rows = res.stats.map((job) => {
+  for (const job of res.stats) {
     if (!isObj(job)) throw new Error("Malformed /api/stats row");
     if (!Array.isArray(job.evaluations) || !job.evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
-    return job;
-  });
-  return { rows, total: res.total, asOf: res.as_of };
+  }
+  return { rows: res.stats, total: res.total, asOf: res.as_of };
 }
-
-export const fetchEndedStats = (
-  baseUrl: string,
-  query: StatsScope & StatsOrder,
-  page: PageRequest,
-) => fetchStats(baseUrl, { ended: true, ...query }, page);
 
 /** What to search, sort and total for every unfinished job. `fetchUnfinishedDetails` has the rest. */
 export function fetchUnfinishedStats(

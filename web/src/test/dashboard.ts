@@ -49,6 +49,7 @@ interface DashboardOptions {
   devices?: Pick<DeviceSummary, "device_id" | "name" | "url">[];
   /** Served newest first, as listed. */
   jobs?: Pick<JobStatus, "job_id" | "title" | "pending_waits" | "phase" | "group" | "parent_job_id" | "created_at" | "updated_at">[];
+  peerJobs?: JobStatus[];
   offlineOrigin?: string;
   omitReconnectReady?: boolean;
   respond?: (url: string, method: string) => Response | Promise<Response> | undefined;
@@ -88,8 +89,7 @@ export function mockDashboard(options: DashboardOptions = {}) {
     if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
     if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
 
-    // Peers have empty lists unless the test supplies their responses.
-    const jobs = url.startsWith("/") ? options.jobs ?? [] : [];
+    const jobs = (url.startsWith("/") ? options.jobs : options.peerJobs) ?? [];
     if (parsed.pathname === "/api/jobs") {
       const query = Object.fromEntries(parsed.searchParams);
       const unknown = Object.keys(query).filter((name) => !JOB_PARAMS.has(name));
@@ -123,7 +123,7 @@ export function mockDashboard(options: DashboardOptions = {}) {
       return jsonResponse({ waits: jobs.flatMap(j => j.pending_waits.map(w => ({ ...w, job_id: j.job_id }))) });
     }
     if (/^\/api\/jobs\/[^/]+\/events$/.test(parsed.pathname)) return jsonResponse({ events: [] });
-    const job = jobs.find(j => url === `/api/jobs/${j.job_id}`);
+    const job = jobs.find(j => parsed.pathname === `/api/jobs/${j.job_id}`);
     return job ? jsonResponse(job) : jsonResponse({ message: "Not found" }, 404);
   });
   return { ...streams, fetched, hold };

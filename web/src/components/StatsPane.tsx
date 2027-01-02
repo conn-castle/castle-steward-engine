@@ -1,13 +1,12 @@
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CodingWorkflowStats,
-  fetchEndedStats,
+  fetchStats,
   fetchStatsSummary,
   fetchUnfinishedDetails,
   fetchUnfinishedStats,
   parseCodingStats,
   RETROSPECTIVE,
-  type StatsScope,
 } from "../api";
 import {
   formatCost,
@@ -34,14 +33,6 @@ const STATUS_ORDER = Object.keys(STATS_STATUS_LABELS) as StatsStatus[];
 // Only built-in coding workflows promise coding stats even when the payload is malformed.
 const BUILTIN_CODING = new Set(["code", "ship", "code-and-ship", "single-agent-code"]);
 const DASH = "—";
-
-interface StatsRow {
-  deviceId: string;
-  job: JobStats;
-  coding: CodingWorkflowStats | null;
-  status: StatsStatus;
-  retro: ReturnType<typeof retrospective>;
-}
 
 const sum = (values: number[]) => values.reduce((total, n) => total + n, 0);
 const mean = (values: number[]) => sum(values) / values.length;
@@ -75,39 +66,7 @@ const SORT_VALUES: Record<StatsOrder["sort"], (job: UnfinishedStats) => number |
   rating: (job) => job.rating,
 };
 
-/** A column header that sorts the whole list on the server. */
-function SortHeader({
-  label,
-  sorts,
-  order,
-  onSort,
-}: {
-  label?: string;
-  sorts: [StatsOrder["sort"], string][];
-  order: StatsOrder;
-  onSort: (sort: StatsOrder["sort"]) => void;
-}) {
-  const direction = order.descending ? "descending" : "ascending";
-  return (
-    <th aria-sort={sorts.some(([sort]) => sort === order.sort) ? direction : undefined}>
-      {label && <span>{label}</span>}
-      {sorts.map(([sort, name]) => (
-        <button
-          key={sort}
-          type="button"
-          className={`sort-btn ${sort === order.sort ? "active" : ""}`.trim()}
-          aria-label={`Sort by ${name.toLowerCase()}`}
-          onClick={() => onSort(sort)}
-        >
-          {name}
-          <span aria-hidden="true">{sort !== order.sort ? "↕" : order.descending ? "↓" : "↑"}</span>
-        </button>
-      ))}
-    </th>
-  );
-}
-
-function Retrospective({ retro }: Pick<StatsRow, "retro">) {
+function Retrospective({ retro }: { retro: ReturnType<typeof retrospective> }) {
   if (!retro) return DASH;
   return (
     <details
@@ -200,25 +159,42 @@ const StatsTable = memo(function StatsTable({
   onSort,
   onSelectJob,
 }: {
-  rows: StatsRow[];
+  rows: (ListedStats & { _device: DeviceInfo })[];
   showGroup: boolean;
   order: StatsOrder;
   onSort: (sort: StatsOrder["sort"]) => void;
   onSelectJob: (deviceId: string, jobId: string) => void;
 }) {
+  function header(sorts: [StatsOrder["sort"], string][], label?: string) {
+    const direction = order.descending ? "descending" : "ascending";
+    return (
+      <th aria-sort={sorts.some(([sort]) => sort === order.sort) ? direction : undefined}>
+        {label && <span>{label}</span>}
+        {sorts.map(([sort, name]) => (
+          <button
+            key={sort}
+            type="button"
+            className={`sort-btn ${sort === order.sort ? "active" : ""}`.trim()}
+            aria-label={`Sort by ${name.toLowerCase()}`}
+            onClick={() => onSort(sort)}
+          >
+            {name}
+            <span aria-hidden="true">{sort !== order.sort ? "↕" : order.descending ? "↓" : "↑"}</span>
+          </button>
+        ))}
+      </th>
+    );
+  }
+
   return (
     <table className="stats-table">
       <thead>
         <tr>
           <th aria-label="Status" />
-          <SortHeader label="Job" sorts={[["created", "Created"]]} order={order} onSort={onSort} />
-          <SortHeader
-            sorts={[["engine_time", "Engine time"], ["human_wait", "Human wait"]]}
-            order={order}
-            onSort={onSort}
-          />
-          <SortHeader sorts={[["cost", "Cost"]]} order={order} onSort={onSort} />
-          <SortHeader sorts={[["rating", "Retrospective"]]} order={order} onSort={onSort} />
+          {header([["created", "Created"]], "Job")}
+          {header([["engine_time", "Engine time"], ["human_wait", "Human wait"]])}
+          {header([["cost", "Cost"]])}
+          {header([["rating", "Retrospective"]])}
           <th>Difficulty &amp; Models</th>
           <th>S1 Review</th>
           <th>S3 PR</th>
@@ -226,63 +202,68 @@ const StatsTable = memo(function StatsTable({
         </tr>
       </thead>
       <tbody>
-        {rows.map(({ deviceId, job, coding, status, retro }) => (
-          <tr
-            key={`${deviceId}:${job.job_id}`}
-            onClick={() => onSelectJob(deviceId, job.job_id)}
-          >
-            <td>
-              <span
-                className={`stat-dot ${status}`}
-                role="img"
-                title={STATS_STATUS_LABELS[status]}
-                aria-label={STATS_STATUS_LABELS[status]}
-              />
-            </td>
-            <td className="stat-job">
-              <a
-                className="stat-title"
-                href={jobHash(deviceId, job.job_id)}
-                title={jobTitle(job)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!isPlainLeftClick(e)) return;
-                  e.preventDefault();
-                  onSelectJob(deviceId, job.job_id);
-                }}
-              >
-                <span>{jobTitle(job)}</span>
-              </a>
-              <div className="stat-meta">
-                <span>{job.workflow}</span>
-                <span>{shortId(job.job_id)}</span>
-                {showGroup && <span>{job.group}</span>}
-                {coding && <PrLink coding={coding} />}
-                {BUILTIN_CODING.has(job.workflow) && job.workflow_stats !== null && coding === null && (
-                  <span
-                    className="warn-pill"
-                    title="This job's workflow statistics are not in the coding format this table understands."
-                  >
-                    <WarnIcon /> Unrecognized stats
-                  </span>
-                )}
-              </div>
-            </td>
-            <td>
-              <Kv k="Engine">{formatSeconds(job.engine_seconds)}</Kv>
-              <Kv k="Human">{formatSeconds(job.human_wait_seconds)}</Kv>
-              <Kv k="Waits">
-                {job.planned_wait_count} planned
-                {job.escalation_wait_count > 0 && (
-                  <span className="stat-esc"> · {job.escalation_wait_count} esc</span>
-                )}
-              </Kv>
-            </td>
-            <td>{formatCost(job.cost_usd)}</td>
-            <td><Retrospective retro={retro} /></td>
-            <CodingCells coding={coding} />
-          </tr>
-        ))}
+        {rows.map((job) => {
+          const deviceId = job._device.id;
+          const coding = parseCodingStats(job.workflow_stats);
+          const status = jobStatus(job);
+          return (
+            <tr
+              key={`${deviceId}:${job.job_id}`}
+              onClick={() => onSelectJob(deviceId, job.job_id)}
+            >
+              <td>
+                <span
+                  className={`stat-dot ${status}`}
+                  role="img"
+                  title={STATS_STATUS_LABELS[status]}
+                  aria-label={STATS_STATUS_LABELS[status]}
+                />
+              </td>
+              <td className="stat-job">
+                <a
+                  className="stat-title"
+                  href={jobHash(deviceId, job.job_id)}
+                  title={jobTitle(job)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isPlainLeftClick(e)) return;
+                    e.preventDefault();
+                    onSelectJob(deviceId, job.job_id);
+                  }}
+                >
+                  <span>{jobTitle(job)}</span>
+                </a>
+                <div className="stat-meta">
+                  <span>{job.workflow}</span>
+                  <span>{shortId(job.job_id)}</span>
+                  {showGroup && <span>{job.group}</span>}
+                  {coding && <PrLink coding={coding} />}
+                  {BUILTIN_CODING.has(job.workflow) && job.workflow_stats !== null && coding === null && (
+                    <span
+                      className="warn-pill"
+                      title="This job's workflow statistics are not in the coding format this table understands."
+                    >
+                      <WarnIcon /> Unrecognized stats
+                    </span>
+                  )}
+                </div>
+              </td>
+              <td>
+                <Kv k="Engine">{formatSeconds(job.engine_seconds)}</Kv>
+                <Kv k="Human">{formatSeconds(job.human_wait_seconds)}</Kv>
+                <Kv k="Waits">
+                  {job.planned_wait_count} planned
+                  {job.escalation_wait_count > 0 && (
+                    <span className="stat-esc"> · {job.escalation_wait_count} esc</span>
+                  )}
+                </Kv>
+              </td>
+              <td>{formatCost(job.cost_usd)}</td>
+              <td><Retrospective retro={retrospective(job)} /></td>
+              <CodingCells coding={coding} />
+            </tr>
+          );
+        })}
       </tbody>
     </table>
   );
@@ -299,95 +280,45 @@ function totalStats(summaries: StatsSummary[], unfinished: UnfinishedStats[]) {
     count(statsStatus(phase, false), jobs - merged);
   }
   for (const job of unfinished) count(jobStatus(job), 1);
-  const costs = [...summaries, ...unfinished].flatMap((s) => s.cost_usd ?? []);
+  const all = [...summaries, ...unfinished];
+  const costs = all.flatMap((s) => s.cost_usd ?? []);
   const retros = [
     ...summaries.flatMap((s) => s.evaluations).filter((e) => e.kind === RETROSPECTIVE),
     ...unfinished.flatMap(({ rating }) => (rating === null ? [] : { average: rating, jobs: 1 })),
   ];
   const rated = sum(retros.map((e) => e.jobs));
   const retro = sum(retros.map((e) => e.average * e.jobs)) / rated;
-  const times = [...summaries, ...unfinished];
   const tiles = [
     ["Jobs", String(sum([...statuses.values()]))],
     ["Cost", formatCost(costs.length ? sum(costs) : null)],
     ["Avg Retro", rated ? `${retro.toFixed(1)} (N=${rated})` : DASH],
-    ["Engine time", formatSeconds(sum(times.map((s) => s.engine_seconds)))],
-    ["Human wait", formatSeconds(sum(times.map((s) => s.human_wait_seconds)))],
+    ["Engine time", formatSeconds(sum(all.map((s) => s.engine_seconds)))],
+    ["Human wait", formatSeconds(sum(all.map((s) => s.human_wait_seconds)))],
   ] as const;
   return { statuses, tiles };
 }
 
-/** One device's unfinished jobs as they were at `asOf`, when Statistics opened. */
-interface DeviceUnfinished {
-  device: DeviceInfo;
-  asOf: string;
-  jobs: UnfinishedStats[];
-}
-
-/**
- * List every unfinished job in scope once. Their values keep changing, so sorting them on the server
- * for each page would repeat or skip rows. Their details load with the page that shows them. Ended
- * jobs never change, so the server sorts, pages and totals those.
- */
-function useUnfinished(devices: DeviceInfo[], group: string | null, since: string | null) {
-  const [loaded, setLoaded] = useState<{
-    key: string;
-    lists: DeviceUnfinished[];
-    errors: string[];
-  } | null>(null);
-  // Device objects are replaced on every live refresh; refetch only when the set changes.
-  const key = JSON.stringify([group, since, devices.map((d) => d.id)]);
-  const devicesRef = useRef(devices);
-  devicesRef.current = devices;
+/** Live refreshes replace device objects. Only repeat the requests when their key changes. */
+function useStatsRequests<T, R>(
+  key: string | null,
+  requests: { device: DeviceInfo; load: (signal: AbortSignal) => Promise<T> }[],
+  combine: (values: T[]) => R,
+) {
+  const [result, setResult] = useState<{ key: string; data: R; errors: string[] } | null>(null);
   useEffect(() => {
-    const devices = devicesRef.current;
+    if (key === null) return;
     const controller = new AbortController();
-    void Promise.allSettled(
-      devices.map((d) => fetchUnfinishedStats(d.baseUrl, { group, since }, controller.signal)),
-    ).then((results) => {
+    void Promise.allSettled(requests.map((r) => r.load(controller.signal))).then((results) => {
       if (controller.signal.aborted) return;
-      const lists = results.flatMap((res, n) =>
-        res.status === "fulfilled"
-          ? [{ device: devices[n], asOf: res.value.as_of, jobs: res.value.jobs }]
-          : [],
-      );
-      setLoaded({ key, lists, errors: loadErrors(results, devices) });
-    });
-    return () => controller.abort();
-  }, [key]);
-  return loaded?.key === key ? loaded : null;
-}
-
-/** Totals for every job in scope, added up across devices once `unfinished` has loaded. */
-function useTotals(scope: StatsScope, unfinished: DeviceUnfinished[] | null) {
-  const [loaded, setLoaded] = useState<{
-    key: string;
-    shown: ReturnType<typeof totalStats> | null;
-    errors: string[];
-  } | null>(null);
-  const key = JSON.stringify([unfinished?.map(({ device, asOf }) => [device.id, asOf]), scope]);
-  const latestRef = useRef({ scope, unfinished });
-  latestRef.current = { scope, unfinished };
-  useEffect(() => {
-    const { scope, unfinished } = latestRef.current;
-    if (!unfinished) return;
-    const controller = new AbortController();
-    void Promise.allSettled(
-      unfinished.map(({ device, asOf }) =>
-        fetchStatsSummary(device.baseUrl, scope, asOf, controller.signal),
-      ),
-    ).then((results) => {
-      if (controller.signal.aborted) return;
-      const summaries = results.flatMap((res) => (res.status === "fulfilled" ? [res.value] : []));
-      setLoaded({
+      setResult({
         key,
-        shown: summaries.length ? totalStats(summaries, unfinished.flatMap(({ jobs }) => jobs)) : null,
-        errors: loadErrors(results, unfinished.map(({ device }) => device)),
+        data: combine(results.flatMap((r) => r.status === "fulfilled" ? [r.value] : [])),
+        errors: loadErrors(results, requests),
       });
     });
     return () => controller.abort();
   }, [key]);
-  return { shown: loaded?.shown ?? null, loading: loaded?.key !== key, errors: loaded?.errors ?? [] };
+  return { data: result?.data, errors: result?.errors ?? [], loading: result?.key !== key };
 }
 
 export function StatsPane({
@@ -422,21 +353,32 @@ export function StatsPane({
     [],
   );
 
-  const unfinished = useUnfinished(devices, group, since);
-  const compare = useMemo(() => compareBy(SORT_VALUES[order.sort], order.descending), [order]);
-  const lists = useMemo(
-    () =>
-      unfinished &&
-      unfinished.lists.map(({ jobs, ...list }) => ({
-        ...list,
-        jobs: jobs.filter((job) => matchesSearch(job, search ?? "")).sort(compare),
-      })),
-    [unfinished, search, compare],
+  // Freeze unfinished values once per device so jobs changing mid-list cannot shift later pages.
+  const scope = JSON.stringify([group, since, devices.map((d) => d.id)]);
+  const unfinished = useStatsRequests(
+    scope,
+    devices.map((device) => ({
+      device,
+      load: async (signal) => {
+        const { jobs, as_of } = await fetchUnfinishedStats(device.baseUrl, { group, since }, signal);
+        return { device, jobs, asOf: as_of };
+      },
+    })),
+    (lists) => lists,
   );
+  const compare = useMemo(() => compareBy(SORT_VALUES[order.sort], order.descending), [order]);
+  const lists = useMemo(() => {
+    if (unfinished.loading || !unfinished.data) return [];
+    return unfinished.data.map(({ jobs, ...list }) => ({
+      ...list,
+      jobs: jobs.filter((job) => matchesSearch(job, search ?? "")).sort(compare),
+    }));
+  }, [unfinished.loading, unfinished.data, search, compare]);
+  const snapshot = unfinished.loading ? null : JSON.stringify([scope, lists.map((list) => list.asOf)]);
+  const filters = { group, since, search };
   const pages = usePages({
-    sources: (lists ?? []).flatMap(({ device, asOf, jobs }): PageSource<ListedStats>[] => [
+    sources: lists.flatMap(({ device, asOf, jobs }): PageSource<ListedStats>[] => [
       {
-        id: `${device.id}:unfinished`,
         device,
         fetchPage: async ({ offset, limit, signal }) => {
           const listed = jobs.slice(offset, offset + limit);
@@ -445,37 +387,28 @@ export function StatsPane({
         },
       },
       {
-        id: `${device.id}:ended`,
         device,
         fetchPage: async (page) => {
-          const query = { group, since, search, ...order };
-          const ended = await fetchEndedStats(device.baseUrl, query, { ...page, asOf });
+          const ended = await fetchStats(device.baseUrl, { ended: true, ...filters, ...order }, { ...page, asOf });
           return { ...ended, rows: ended.rows.map(listEnded) };
         },
       },
     ]),
-    scope: lists && JSON.stringify([group, since, lists.map(({ asOf }) => asOf)]),
-    query: JSON.stringify([search, order]),
+    scope: snapshot,
+    query: { search, order },
     compare,
   });
-  const totals = useTotals({ group, since, search }, lists);
-  const loading = !unfinished || pages.loading;
-  const rows = useMemo(
-    () =>
-      pages.rows.map(({ device, row: job }): StatsRow => {
-        const coding = parseCodingStats(job.workflow_stats);
-        return {
-          deviceId: device.id,
-          job,
-          coding,
-          retro: retrospective(job),
-          status: jobStatus(job),
-        };
-      }),
-    [pages.rows],
+  const totals = useStatsRequests(
+    snapshot && JSON.stringify([snapshot, search]),
+    lists.map(({ device, asOf }) => ({
+      device,
+      load: (signal) => fetchStatsSummary(device.baseUrl, filters, asOf, signal),
+    })),
+    (summaries) => summaries.length ? totalStats(summaries, lists.flatMap((list) => list.jobs)) : null,
   );
-  // A device that is failing usually fails both requests the same way.
-  const errors = [...new Set([...(unfinished?.errors ?? []), ...pages.errors, ...totals.errors])];
+  const shown = totals.data;
+  const loading = unfinished.loading || pages.loading;
+  const errors = [...new Set([...unfinished.errors, ...pages.errors, ...totals.errors])];
 
   return (
     <section className="detail-pane" aria-label="Statistics">
@@ -516,10 +449,10 @@ export function StatsPane({
         <div className="empty-detail">No online devices to load statistics from.</div>
       ) : (
         <>
-          {!totals.shown && totals.loading && <div className="stats-summary">Adding up totals…</div>}
-          {totals.shown && (
+          {!shown && totals.loading && <div className="stats-summary">Adding up totals…</div>}
+          {shown && (
             <div className="stats-summary" aria-busy={totals.loading}>
-              {totals.shown.tiles.map(([label, value]) => (
+              {shown.tiles.map(([label, value]) => (
                 <div key={label} className="stat-tile">
                   <span className="stat-k">{label}</span>
                   <span className="stat-tile-value">{value}</span>
@@ -530,16 +463,16 @@ export function StatsPane({
                   <span key={status} className="stats-count">
                     <span className={`stat-dot ${status}`} aria-hidden="true" />
                     {STATS_STATUS_LABELS[status]}
-                    <b>{totals.shown!.statuses.get(status) ?? 0}</b>
+                    <b>{shown.statuses.get(status) ?? 0}</b>
                   </span>
                 ))}
               </div>
             </div>
           )}
           <PagedList className="stats-scroll" pages={{ ...pages, loading, errors }}>
-            {rows.length > 0 ? (
+            {pages.rows.length > 0 ? (
               <StatsTable
-                rows={rows}
+                rows={pages.rows}
                 showGroup={group === null}
                 order={order}
                 onSort={sortBy}
