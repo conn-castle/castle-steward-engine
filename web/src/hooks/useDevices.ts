@@ -40,6 +40,7 @@ interface DeviceRuntime {
   workflowsLoaded: boolean;
   workflowsInFlight: boolean;
   refreshTimer: number | null;
+  retryTimer: number | null;
   reconnectTimer: number | null;
   // Work for the next debounced refresh. A failed full refresh stays pending.
   fullPending: boolean;
@@ -217,6 +218,7 @@ export const FRESH_ALERT_MS = 60_000;
 
 // A replay after a long sleep can touch thousands of jobs. Past this many, one full refresh is cheaper.
 const MAX_JOB_REFRESHES = 20;
+const RETRY_MS = 5000;
 const GROUP_EVENTS = new Set<string>(["job_created", "job_completed", "job_abandoned"]);
 
 // The job lock can still be held just after the job starts waiting or fails.
@@ -256,6 +258,7 @@ function createDeviceController(
         workflowsLoaded: false,
         workflowsInFlight: false,
         refreshTimer: null,
+        retryTimer: null,
         reconnectTimer: null,
         fullPending: false,
         groupsPending: false,
@@ -277,6 +280,7 @@ function createDeviceController(
     rt.closeStream?.();
     rt.closeStream = null;
     if (rt.refreshTimer !== null) window.clearTimeout(rt.refreshTimer);
+    if (rt.retryTimer !== null) window.clearTimeout(rt.retryTimer);
     if (rt.reconnectTimer !== null) window.clearTimeout(rt.reconnectTimer);
     runtimes.delete(deviceId);
   };
@@ -384,7 +388,7 @@ function createDeviceController(
         ...d.openWaits.filter((w) => newer(w.job_id)),
       ],
       loaded: true,
-      // A failed first refresh marks the device offline, although its event stream is still open.
+      // A failed refresh marks a peer offline, although its event stream can still be open.
       status: d.status === "offline" && rt.closeStream ? "live" : d.status,
     }));
     applyGroups(deviceId, groups, seq);
@@ -426,11 +430,21 @@ function createDeviceController(
       rt.fullPending = true;
       if (reloadEvents) rt.eventsReloadPending = true;
       error = `${label} failed: ${errorText(err)}`;
-      updateDevice(deviceId, (d) =>
-        d.loaded ? d : { ...d, loaded: true, status: d.isLocal ? d.status : "offline" },
-      );
+      updateDevice(deviceId, (d) => ({ ...d, loaded: true, status: d.isLocal ? d.status : "offline" }));
+      retryLater(deviceId, rt);
     }
     if (!disposed) await listener.current?.onRefreshed(deviceId, { full: true, reloadEvents, error });
+  };
+
+  const retryPending = (deviceId: string, rt: DeviceRuntime) => {
+    if (rt.fullPending || rt.groupsPending || rt.dirtyJobIds.size > 0) scheduleRefresh(deviceId, {});
+  };
+
+  /** Retry failed work even if no event arrives, since a quiet device can have a job waiting. */
+  const retryLater = (deviceId: string, rt: DeviceRuntime) => {
+    if (runtimes.get(deviceId) !== rt) return;
+    if (rt.retryTimer !== null) window.clearTimeout(rt.retryTimer);
+    rt.retryTimer = window.setTimeout(() => retryPending(deviceId, rt), RETRY_MS);
   };
 
   const scheduleRefresh = (
@@ -478,6 +492,7 @@ function createDeviceController(
         else rt.dirtyJobIds.add(id);
         failedJobs.set(id, { message: `Refresh failed: ${errorText(res.reason)}`, notFound });
       }
+      if (rt.groupsPending || rt.dirtyJobIds.size > 0) retryLater(deviceId, rt);
       await listener.current?.onRefreshed(deviceId, {
         full: false,
         reloadEvents: reload,
@@ -511,7 +526,7 @@ function createDeviceController(
         // A resumed stream can continue from its last event ID without sending "ready", so check
         // health and retry any refresh that failed.
         if (rt.hasOpenedStream && dev.isLocal) void refreshHealth(dev);
-        if (rt.fullPending || rt.groupsPending || rt.dirtyJobIds.size > 0) scheduleRefresh(deviceId, {});
+        retryPending(deviceId, rt);
         rt.hasOpenedStream = true;
       },
       onError: (closed) => {
@@ -532,7 +547,7 @@ function createDeviceController(
             rt.reconnectTimer = window.setTimeout(() => {
               rt.reconnectTimer = null;
               connect(deviceId);
-            }, 5000);
+            }, RETRY_MS);
           }
         }
       },

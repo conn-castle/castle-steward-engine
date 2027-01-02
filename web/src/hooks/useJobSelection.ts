@@ -399,7 +399,7 @@ export function useJobSelection({
     if (currentDevices.length === 0) return;
     if (
       selectionRef.current.jobId === hash.jobId &&
-      (!hash.deviceId || selectionRef.current.deviceId === hash.deviceId)
+      selectionRef.current.deviceId === linkedDevice(currentDevices, hash.deviceId)?.id
     ) {
       showMobileDetail();
       return;

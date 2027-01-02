@@ -333,6 +333,10 @@ describe("App navigation and job selection", () => {
     await screen.findByRole("heading", { name: "Peer original" });
     await screen.findByText(/related busy/);
     expect(screen.getAllByText(/Disk is nearly full/).length).toBeGreaterThan(0);
+
+    // As when going Back to this device's copy, whose link names no device.
+    location.hash = `#job=${copy.job_id}`;
+    await screen.findByRole("heading", { name: "Local copy" });
   });
 
   it("lists a peer's history once a retry succeeds, and opens no history job after leaving it", async () => {

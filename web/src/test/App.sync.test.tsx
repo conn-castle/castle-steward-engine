@@ -143,7 +143,9 @@ describe("App live updates", () => {
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
   });
 
-  it("retries a peer's failed refreshes when its stream resumes without a ready event", async () => {
+  it("shows a peer as offline while its refreshes fail, and retries them without an event", async () => {
+    vi.useFakeTimers();
+    const after = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
     const peer = { device_id: "rem", name: "Peer", url: "https://peer.example.ts.net" };
     let job = makeJob("22222222-2222-4222-8222-222222222223", "Peer wait", {
       phase: "waiting",
@@ -157,23 +159,27 @@ describe("App live updates", () => {
         if (down && url.startsWith(`${peer.url}/api/jobs`)) return jsonResponse({ message: "busy" }, 500);
       },
     });
-    const resume = () => act(() => {
-      down = false;
+    render(<App />);
+    await after(200);
+    // A resumed stream sends no ready event. The refresh fails again.
+    act(() => {
       instances[1].onerror?.();
       instances[1].onopen?.();
     });
-    render(<App />);
-    await settle();
-    expect(screen.queryByText("Proceed?")).toBeNull();
-    resume();
-    await screen.findByText("Proceed?");
+    await after(200);
+    screen.getByTitle(/peer.* \(offline\)/);
+    down = false;
+    await after(5200);
+    screen.getByTitle(/peer.* \(live\)/);
+    screen.getByText("Proceed?");
 
     down = true;
     job = { ...job, title: "Renamed" };
     instances[1].emit("job_warning", JSON.stringify({ seq: 1, job_id: job.job_id, ts: job.updated_at, type: "job_warning" }));
-    await settle();
-    resume();
-    await screen.findByRole("heading", { name: "Renamed" });
+    await after(200);
+    down = false;
+    await after(5200);
+    screen.getByRole("heading", { name: "Renamed" });
   });
 
   it("drops ended jobs and keeps the newest group counts when responses cross", async () => {
