@@ -463,6 +463,8 @@ def _route_check_readiness(state: ShipStateBase) -> str:
         return "ask" if readiness.pending else "gate"
     if state.merge_certified_for_current_snapshot():
         return "merge"
+    if state.has_merge_approval_for_current_head():
+        return "wait_ci" if readiness.pending else "ask"
     if readiness.pending:
         return "wait_ci"
     return "gate"

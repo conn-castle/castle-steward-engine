@@ -1001,6 +1001,38 @@ def test_pending_timeout_and_new_comment_voids_certification(
         assert gh.read()["state"] == "MERGED"
 
 
+def test_approved_head_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, head, gh, inputs = ship_fixture(
+        tmp_path, monkeypatch, 872, config={"max_auto_resolutions": 0}
+    )
+    objection = "Rename the helper"
+
+    def resolve(ctx: FakeTurnContext) -> dict[str, Any]:
+        assert "DIRTY" in ctx.prompt and "Keep both edits" in ctx.prompt
+        assert objection not in ctx.prompt and "gate_response" not in ctx.prompt
+        gh.update(mergeStateStatus="CLEAN")
+        _commit(ctx.workdir, "app.py", "x = 2\n", "Resolve conflict")
+        return {"responses": []}
+
+    al = fake_al(
+        gh=gh, gates=(("request_changes", objection), "merge"), submit_pr_resolution=resolve
+    )
+    with coding_job(tmp_path, "ship", inputs, al) as (eng, jid):
+        first = expect_wait(eng.run(jid), "ask_pr_decision")
+        assert objection in (first.wait.context or "")
+        gh.update(mergeStateStatus="DIRTY")
+        reply_choice(eng, jid, first, "merge")
+        blocked = expect_wait(eng.run(jid), "ask_pr_decision")
+        assert len(node_summaries(eng, jid)["merge_gate"]) == 1
+        context = blocked.wait.context or ""
+        assert "DIRTY" in context and objection not in context
+        reply_choice(eng, jid, blocked, "fix", "Keep both edits")
+        result = eng.run(jid)
+        assert result.phase == "completed"
+        current = ShipState.model_validate(result.state).require_pr().current
+        assert current.head_sha != head and current.verdict is not None
+
+
 def test_merge_certification_requires_verdict_and_survives_wait(tmp_path: Path) -> None:
     head = "a" * 40
     snap = make_readiness(58, head)
@@ -1308,7 +1340,7 @@ def test_reject_unproven_update(update_job: UpdateJob, move: str, pattern: str) 
 def test_updated_head_requires_new_decision(update_job: UpdateJob, move: str) -> None:
     u = update_job
     done = u.engine.run(u.jid)
-    assert done.phase == "waiting" and u.gates == 2
+    assert done.phase == "waiting" and u.gates == (2 if move == "fix" else 1)
     if move == "fix":
         assert u.new in str(done.pending_waits[0].wait.version)
     else:

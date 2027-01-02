@@ -406,8 +406,9 @@ def test_code_review_still_blocking_deferrals_and_pr_wait_payloads(
             isinstance(r, waits.Artifact) and r.name == "merge-context-a1.md" for r in w1.wait.links
         )
         reply_choice(eng, jid, w1, "merge")
+        gh.update(review_threads=[gh_thread(gh_tcomment(701, "new blocker"))])
         w2 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=True)
-        assert w2.wait.context and "g2" in w2.wait.context
+        assert w2.wait.context and "DIRTY" in w2.wait.context and "g2" in w2.wait.context
         reply_choice(eng, jid, w2, "stop")
         done = eng.run(jid)
         assert done.phase == "completed" and gh.read()["state"] == "OPEN"
