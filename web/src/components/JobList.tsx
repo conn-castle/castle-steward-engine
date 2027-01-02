@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { formatAge, isPlainLeftClick, jobHash, jobTitle, shortId, SORT_LABELS } from "../format";
 import type { DeviceInfo, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
-import { PhasePill, StatsIcon, WaitPill, WarnIcon } from "./Shared";
+import type { Pages } from "../hooks/usePages";
+import { PagedList, PhasePill, SearchBox, StatsIcon, WaitPill, WarnIcon } from "./Shared";
 
 const SCOPE_HEADINGS: Record<string, string> = {
   attention: "Needs Attention",
@@ -10,34 +11,38 @@ const SCOPE_HEADINGS: Record<string, string> = {
 };
 
 export function JobList({
-  jobs,
   waitMap,
   scope,
   groupTab,
   sortBy,
+  search,
   filteredDevice,
-  anyTruncated,
+  isHistory,
+  pages,
   selectedDeviceId,
   selectedJobId,
   statsOpen,
   onToggleStats,
   onSelectGroupTab,
   onSelectSort,
+  onSearch,
   onSelectJob,
 }: {
-  jobs: JobWithDevice[];
   waitMap: OldestWaitMap;
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
+  search: string;
   filteredDevice: DeviceInfo | null;
-  anyTruncated: boolean;
+  isHistory: boolean;
+  pages: Pages<JobWithDevice>;
   selectedDeviceId: string | null;
   selectedJobId: string | null;
   statsOpen: boolean;
   onToggleStats: () => void;
   onSelectGroupTab: (tab: GroupTab) => void;
   onSelectSort: (sort: SortBy) => void;
+  onSearch: (search: string) => void;
   onSelectJob: (deviceId: string, jobId: string) => void;
 }) {
   const [sortOpen, setSortOpen] = useState(false);
@@ -61,6 +66,9 @@ export function JobList({
     };
   }, [sortOpen]);
 
+  const { rows: jobs } = pages;
+  const sorts = (Object.keys(SORT_LABELS) as SortBy[]).filter((k) => !isHistory || k !== "wait_age");
+  const sort = sorts.includes(sortBy) ? sortBy : "updated";
   const isGroup = scope.startsWith("group:");
   const baseHeading = SCOPE_HEADINGS[scope] || scope.slice(6);
   const heading = filteredDevice ? `${baseHeading} · ${filteredDevice.name}` : baseHeading;
@@ -113,32 +121,39 @@ export function JobList({
                 setSortOpen((v) => !v);
               }}
             >
-              <span>{SORT_LABELS[sortBy]}</span>
+              <span>{SORT_LABELS[sort]}</span>
               <span className="custom-select-caret">{"\u25BE"}</span>
             </button>
             <div className="custom-select-menu" role="listbox">
-              {(Object.entries(SORT_LABELS) as [SortBy, string][]).map(([k, lbl]) => (
+              {sorts.map((k) => (
                 <button
                   key={k}
                   type="button"
-                  className={`custom-select-opt ${sortBy === k ? "active" : ""}`}
+                  className={`custom-select-opt ${sort === k ? "active" : ""}`}
                   role="option"
-                  aria-selected={sortBy === k}
+                  aria-selected={sort === k}
                   onClick={() => {
                     onSelectSort(k);
                     setSortOpen(false);
                   }}
                 >
-                  {lbl}
+                  {SORT_LABELS[k]}
                 </button>
               ))}
             </div>
           </div>
         </div>
       </div>
-      <div className="list-scroll">
+      <div className="list-search">
+        <SearchBox label="Search jobs" value={search} onSearch={onSearch} />
+      </div>
+      <PagedList className="list-scroll" pages={pages}>
         {jobs.length === 0 ? (
-          <div className="empty-list">No jobs in this view.</div>
+          !pages.loading && !pages.errors.length && (
+            <div className="empty-list">
+              {search.trim() ? "No jobs match this search." : "No jobs in this view."}
+            </div>
+          )
         ) : (
           jobs.map((job) => {
             const key = `${job._device.id}:${job.job_id}`;
@@ -185,8 +200,7 @@ export function JobList({
             );
           })
         )}
-        {anyTruncated && <div className="empty-list">Some device job lists were truncated.</div>}
-      </div>
+      </PagedList>
     </section>
   );
 }

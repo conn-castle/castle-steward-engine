@@ -1,4 +1,5 @@
 import { NEEDS_ATTENTION, TERMINAL } from "../format";
+import { countEnded } from "../hooks/useDevices";
 import type { Phase } from "../types";
 import type { ColorMode, DeviceInfo, JobWithDevice, ThemeFamily } from "../view-types";
 
@@ -14,6 +15,7 @@ function worstDot(dot: NavDot, phase: Phase): NavDot {
 
 export function Rail({
   devices,
+  activeDevices,
   pool,
   scope,
   deviceFilter,
@@ -25,6 +27,8 @@ export function Rail({
   onToggleDeviceFilter,
 }: {
   devices: DeviceInfo[];
+  /** The devices that `pool` covers. */
+  activeDevices: DeviceInfo[];
   pool: JobWithDevice[];
   scope: string;
   deviceFilter: string | null;
@@ -37,7 +41,11 @@ export function Rail({
 }) {
   const attentionCount = pool.filter((j) => NEEDS_ATTENTION.has(j.phase)).length;
   const activeCount = pool.filter((j) => !TERMINAL.has(j.phase)).length;
-  const groups = new Map<string, { active: number; dot: NavDot }>();
+  // `pool` has few of the ended jobs, so the server counts those.
+  const serverGroups = activeDevices.flatMap((d) => d.groups);
+  const groups = new Map<string, { active: number; dot: NavDot }>(
+    serverGroups.map((g) => [g.name, { active: 0, dot: null }]),
+  );
   for (const job of pool) {
     const g = groups.get(job.group) || { active: 0, dot: null };
     if (!TERMINAL.has(job.phase)) g.active += 1;
@@ -84,7 +92,7 @@ export function Rail({
           pool.reduce<NavDot>((dot, j) => worstDot(dot, j.phase), null),
         )}
         {renderNavBtn("active", "All Active Jobs", activeCount)}
-        {renderNavBtn("history", "History", pool.length - activeCount)}
+        {renderNavBtn("history", "History", countEnded(activeDevices))}
       </div>
       <div>
         <div className="rail-section-title">Devices</div>

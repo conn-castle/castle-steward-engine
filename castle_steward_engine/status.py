@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime
 from enum import StrEnum
+from typing import TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -26,6 +29,32 @@ class Phase(StrEnum):
     ABANDONING = "abandoning"
     ABANDONED = "abandoned"
     COMPLETED = "completed"
+
+
+class JobSort(StrEnum):
+    """What a job list is ordered by. Jobs without a value come last in either direction."""
+
+    CREATED = "created"
+    UPDATED = "updated"
+    COST = "cost"
+    ENGINE_TIME = "engine_time"
+    HUMAN_WAIT = "human_wait"
+    RATING = "rating"
+
+
+class JobFilters(TypedDict, total=False):
+    """Conditions that a listed job must all meet. `None` means any."""
+
+    group: str | None
+    workflow: str | None
+    since: datetime | None  # `created_at` at or after
+    until: datetime | None  # `created_at` before
+    search: str | None  # every word is in the title, group or workflow, or starts the job ID
+    ended: bool | None
+    # Only jobs created before this, with `ended` as it was then.
+    as_of: datetime | None
+    related_to: UUID | None  # that job's parent and children
+    job_ids: Sequence[UUID] | None
 
 
 class TurnStatus(StrEnum):
@@ -120,6 +149,26 @@ class JobSummary(BaseModel):
     ended_at: str | None = None
 
 
+class GroupSummary(BaseModel):
+    """One job group and how many of its jobs have ended."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    ended_jobs: int
+
+
+class JobActivity(BaseModel):
+    """Time and wait totals derived from one job's events."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    engine_seconds: float = Field(ge=0.0)
+    human_wait_seconds: float = Field(ge=0.0)
+    planned_wait_count: int = Field(ge=0)
+    escalation_wait_count: int = Field(ge=0)
+
+
 class JobStatus(JobSummary):
     input: JsonValue
     workflow_stats: dict[str, JsonValue] | None = None
@@ -183,6 +232,10 @@ class CheckResult(BaseModel):
     issues: list[CompatibilityIssue] = Field(default_factory=list)
 
 
+def ended_phase(desired_state: DesiredState) -> Phase:
+    return Phase.ABANDONED if desired_state == DesiredState.ABANDONED else Phase.COMPLETED
+
+
 def derive_phase(
     *,
     ended_at: str | None,
@@ -193,7 +246,7 @@ def derive_phase(
 ) -> Phase:
     """Derive canonical job phase strictly from persisted SQLite fields and lock state."""
     if ended_at is not None:
-        return Phase.ABANDONED if desired_state == DesiredState.ABANDONED else Phase.COMPLETED
+        return ended_phase(desired_state)
     if desired_state == DesiredState.ABANDONED:
         return Phase.ABANDONING
     if running:

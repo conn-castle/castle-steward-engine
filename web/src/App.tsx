@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { fetchJobArtifact } from "./api";
+import { fetchEndedJobs, fetchJobArtifact } from "./api";
 import { JobDetailPane } from "./components/JobDetailPane";
 import { JobList } from "./components/JobList";
 import { ModalHost } from "./components/Modals";
@@ -13,12 +13,16 @@ import {
   buildOldestWaitMap,
   buildVisiblePool,
   computeLivePill,
-  filterAndSortJobs,
+  countEnded,
   getActiveDevices,
+  historyList,
+  isOnline,
+  listOpenJobs,
   useDevices,
 } from "./hooks/useDevices";
 import { useJobNotifications } from "./hooks/useJobNotifications";
 import { useJobSelection } from "./hooks/useJobSelection";
+import { useDebounced, useLocalPages, usePages } from "./hooks/usePages";
 import { useResponsiveShell } from "./hooks/useResponsiveShell";
 import {
   EMPTY_DRAFT,
@@ -38,6 +42,7 @@ const INITIAL_VIEW: ViewFilterState = {
   scope: "attention",
   groupTab: "active",
   sortBy: "updated",
+  search: "",
   deviceFilter: null,
 };
 
@@ -76,16 +81,8 @@ export function App() {
     onEscape: () => setModalState(null),
     onVisible: devicesState.checkLocalHealth,
   });
-  const jobState = useJobSelection({
-    devices: devicesState,
-    shell,
-    viewRef,
-    onFallbackScope: (scope) => updateView({ scope }),
-  });
-
   const { devices, bootError } = devicesState;
   const { statsOpen, setStatsOpen } = shell;
-  const { selection, drafts } = jobState;
 
   const activeDevices = useMemo(
     () => getActiveDevices(devices, view.deviceFilter),
@@ -99,10 +96,32 @@ export function App() {
     () => buildOldestWaitMap(devices, view.deviceFilter),
     [devices, view.deviceFilter],
   );
-  const jobs = useMemo(
-    () => filterAndSortJobs(pool, waitMap, view.scope, view.groupTab, view.sortBy),
-    [pool, waitMap, view.scope, view.groupTab, view.sortBy],
+  const search = useDebounced(view.search);
+  const { ended, query, compare } = historyList({ ...view, search });
+  const historyDevices = activeDevices.filter(isOnline);
+  const historyPages = usePages({
+    sources: historyDevices.map((device) => ({
+      device,
+      fetchPage: (request) => fetchEndedJobs(device.baseUrl, query, request),
+    })),
+    scope: ended ? query.group ?? "" : null,
+    query,
+    version: historyDevices.map((d) => countEnded([d])).join(),
+    compare,
+  });
+  const openJobs = useMemo(
+    () => ended ? [] : listOpenJobs(pool, waitMap, view),
+    [pool, waitMap, view, ended],
   );
+  const openPages = useLocalPages(openJobs, JSON.stringify(view));
+  const jobState = useJobSelection({
+    devices: devicesState,
+    shell,
+    viewRef,
+    historyJobs: ended && !historyPages.loading ? historyPages.rows : null,
+    onFallbackScope: (scope) => updateView({ scope }),
+  });
+  const { selection, drafts } = jobState;
   const selectedDevice = devices.find((d) => d.id === selection.deviceId) || null;
   const filteredDevice = view.deviceFilter
     ? devices.find((d) => d.id === view.deviceFilter) || null
@@ -220,6 +239,7 @@ export function App() {
     // The cached job phase can lag behind the event that triggered the notification.
     updateView({
       scope: "attention",
+      search: "",
       deviceFilter: viewRef.current.deviceFilter === deviceId ? deviceId : null,
     });
     handleSelectJob(deviceId, jobId);
@@ -409,6 +429,7 @@ export function App() {
         )}
         <Rail
           devices={devices}
+          activeDevices={activeDevices}
           pool={pool}
           scope={view.scope}
           deviceFilter={view.deviceFilter}
@@ -421,7 +442,7 @@ export function App() {
             const next = updateView({ scope: nextScope });
             shell.setRailOpen(false);
             if (!statsOpen) shell.setShowMobileDetail(false);
-            jobState.reconcileSelectionForView(next.scope, next.groupTab, next.deviceFilter);
+            jobState.reconcileSelectionForView(next);
           }}
           onToggleDeviceFilter={(devId) => {
             jobState.markBootFallbackDone();
@@ -429,35 +450,35 @@ export function App() {
             const next = updateView({ deviceFilter: nextFilter });
             shell.setRailOpen(false);
             if (!statsOpen) shell.setShowMobileDetail(false);
-            jobState.reconcileSelectionForView(next.scope, next.groupTab, next.deviceFilter);
+            jobState.reconcileSelectionForView(next);
           }}
         />
 
         <JobList
-          jobs={jobs}
           waitMap={waitMap}
           scope={view.scope}
           groupTab={view.groupTab}
           sortBy={view.sortBy}
+          search={view.search}
           filteredDevice={filteredDevice}
-          anyTruncated={activeDevices.some((d) => d.jobsTruncated)}
+          isHistory={ended}
+          pages={ended ? historyPages : openPages}
           selectedDeviceId={selection.deviceId}
           selectedJobId={selection.jobId}
           statsOpen={statsOpen && !bootError}
           onToggleStats={() => setStatsView(!statsOpen)}
           onSelectGroupTab={(nextTab: GroupTab) => {
             const next = updateView({ groupTab: nextTab });
-            jobState.reconcileSelectionForView(next.scope, next.groupTab, next.deviceFilter);
+            jobState.reconcileSelectionForView(next);
           }}
           onSelectSort={(nextSort: SortBy) => updateView({ sortBy: nextSort })}
+          onSearch={(nextSearch) => updateView({ search: nextSearch })}
           onSelectJob={handleSelectJob}
         />
 
         {statsOpen && !bootError ? (
           <StatsPane
-            devices={
-              filteredDevice ? [filteredDevice] : devices.filter((d) => d.status !== "offline")
-            }
+            devices={historyDevices}
             group={view.scope.startsWith("group:") ? view.scope.slice(6) : null}
             onSelectJob={handleSelectJob}
             onMobileBack={() => setStatsView(false)}
@@ -469,6 +490,7 @@ export function App() {
             errorBanner={selection.errorBanner}
             device={selectedDevice}
             job={selection.job}
+            related={selection.related}
             events={selection.events}
             eventsTruncated={selection.eventsTruncated}
             nodeFilter={selection.nodeFilter}

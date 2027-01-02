@@ -1,6 +1,7 @@
-import { Fragment } from "react";
-import { type CodingWorkflowStats, safeHref } from "../api";
+import { Fragment, type ReactNode, useEffect, useRef } from "react";
+import { type CodingWorkflowStats, PAGE_SIZE, safeHref } from "../api";
 import { relativeDisplayPath } from "../format";
+import type { Pages } from "../hooks/usePages";
 import type { ChoiceOption, Question, JobStatus, CodeDiff, HtmlTarget, WaitBadge, WaitLink } from "../types";
 
 export function PrLink({ coding }: { coding: CodingWorkflowStats }) {
@@ -322,5 +323,89 @@ export function DecisionOptions({ question }: { question: Question }) {
         <li key={option.id}><OptionContent option={option} question={question} /></li>
       ))}
     </ul>
+  );
+}
+
+export function SearchBox({
+  label,
+  value,
+  onSearch,
+}: {
+  label: string;
+  value: string;
+  onSearch: (value: string) => void;
+}) {
+  return (
+    <input
+      type="search"
+      className="search-box"
+      aria-label={label}
+      placeholder="Search title, group, workflow or ID"
+      maxLength={200}
+      value={value}
+      onChange={(e) => onSearch(e.target.value)}
+    />
+  );
+}
+
+/** A scrolling server-paged list with its page controls below. */
+export function PagedList({
+  className,
+  pages,
+  children,
+}: {
+  className: string;
+  pages: Pages<unknown>;
+  children: ReactNode;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const { id, page, rows, total, hasMore, loading, errors, goTo } = pages;
+  const before = page * PAGE_SIZE;
+  // A failed request leaves rows out, so only a complete page knows its position.
+  const complete = rows.length > 0 && (page === 0 || errors.length === 0);
+  useEffect(() => {
+    scrollRef.current!.scrollTop = 0;
+  }, [id]);
+  return (
+    <>
+      {errors.map((msg) => (
+        <div key={msg} className="error-banner" role="alert">
+          {msg}
+        </div>
+      ))}
+      <div ref={scrollRef} className={className} aria-busy={loading}>
+        {children}
+      </div>
+      {(rows.length > 0 || page > 0) && (
+        <nav className="pager" aria-label="Pages">
+          <span>
+            {complete
+              ? `${(before + 1).toLocaleString()}–${(before + rows.length).toLocaleString()} of ${total.toLocaleString()}`
+              : `Page ${(page + 1).toLocaleString()}`}
+          </span>
+          {(page > 0 || hasMore) && (
+            <span className="pager-buttons">
+              {(
+                [
+                  ["First", 0, page > 0],
+                  ["Previous", page - 1, page > 0],
+                  ["Next", page + 1, hasMore],
+                ] as const
+              ).map(([label, target, enabled]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="text-btn"
+                  disabled={loading || !enabled}
+                  onClick={() => goTo(target)}
+                >
+                  {label}
+                </button>
+              ))}
+            </span>
+          )}
+        </nav>
+      )}
+    </>
   );
 }

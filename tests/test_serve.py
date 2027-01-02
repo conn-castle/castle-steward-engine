@@ -346,10 +346,77 @@ def test_stats_filters_and_evaluations(sup: Supervisor) -> None:
             "reasoning_effort": "medium",
         }
 
+        (full,) = _stats(job_ids=f"{job_id},{uuid4()}")
+        query = "group=grp&rating_kind=pr_retrospective"
+        (listed,) = client.get(f"/api/stats/unfinished?{query}").json()["jobs"]
+        assert (listed.pop("rating"), listed.pop("flags")) == (8.5, [])
+        assert listed.pop("human_wait_seconds") >= cast(float, full["human_wait_seconds"])
+        assert listed.items() <= full.items()  # without the workflow statistics and evaluations
+        assert client.get(f"/api/stats/unfinished?{query}&search=a").status_code == 422
+        assert client.get("/api/stats?job_ids=bogus").status_code == 422
+
         created_at = cast(str, row["created_at"])
         assert len(_stats(since=created_at)) == 1 and _stats(until=created_at) == []
         assert _stats(group="other") == [] and _stats(workflow="other") == []
         assert client.get("/api/stats?since=yesterday").status_code == 422
+
+        assert len(_stats(limit="1")) == 1 and _stats(limit="1", offset="1") == []
+        assert len(_stats(search="ALPHA", descending="false")) == 1
+        assert client.get("/api/stats?sort=cost").status_code == 422  # unfinished jobs still change
+        page = client.get("/api/stats?search=alpha&offset=1").json()
+        assert (page["stats"], page["total"]) == ([], 1)
+        assert client.get("/api/stats/summary?search=beta").json()["phases"] == []
+        assert client.get("/api/stats?limit=501").status_code == 422
+        assert client.get("/api/stats/summary?group=grp").json()["phases"] == []
+        sup.engine.abandon(job_id)
+        assert len(_stats(ended="true", sort="cost")) == 1
+        summary = client.get("/api/stats/summary?group=grp").json()
+        assert summary["phases"] == [{"phase": "abandoned", "jobs": 1, "flags": {}}]
+        assert client.get("/api/stats/summary?group=other").json()["phases"] == []
+        assert client.get("/api/stats/summary?limit=1").status_code == 422
+
+
+def test_dashboard_job_lists_split_open_and_ended_jobs(sup: Supervisor) -> None:
+    with _client(sup, ServeSettings(poll_interval_seconds=60)) as client:
+        open_id = str(sup.engine.start("demo", {"name": "open"}).job_id)
+        ended = sup.engine.start("demo", {"name": "ended"}).job_id
+        sup.engine.abandon(ended)
+
+        def _ids(query: str) -> list[str]:
+            return [job["job_id"] for job in client.get(f"/api/jobs?{query}").json()["jobs"]]
+
+        assert _ids("ended=false") == [open_id]
+        assert _ids("ended=true&sort=updated") == [str(ended)]
+        assert _ids(f"related_to={open_id}") == []
+        assert _ids("sort=created&descending=false") == [open_id, str(ended)]
+        for query, total in (("limit=1", 2), ("search=ended", 1), ("phase=queued", None)):
+            assert client.get(f"/api/jobs?{query}").json()["total"] == total
+        # Open jobs' costs and update times change, so pages sorted by them could repeat rows.
+        for query in (
+            "sort=bogus",
+            "sort=engine_time",
+            "sort=cost",
+            "ended=false&sort=updated",
+            "search=" + "x" * 201,
+        ):
+            assert client.get(f"/api/jobs?{query}").status_code == 422
+        assert client.get("/api/groups").json() == {"groups": [{"name": "grp", "ended_jobs": 1}]}
+
+        # Later pages can repeat `as_of` to stay steady while more jobs end or start.
+        as_of = client.get("/api/stats").json()["as_of"]
+        sup.engine.abandon(UUID(open_id))
+        sup.engine.start("demo", {"name": "later"})
+        for path, then, now in (
+            ("/api/jobs?ended=true", 1, 2),
+            ("/api/jobs?ended=false", 1, 1),
+            ("/api/stats?", 2, 3),
+        ):
+            page = client.get(f"{path}&as_of={as_of}").json()
+            assert (page["total"], page["as_of"]) == (then, as_of)
+            assert client.get(path).json()["total"] == now
+        assert _ids(f"ended=false&as_of={as_of}") == [open_id]
+        totals = client.get(f"/api/stats/summary?as_of={as_of}").json()
+        assert sum(phase["jobs"] for phase in totals["phases"]) == 1
 
 
 @pytest.mark.usefixtures("isolate_git_env")

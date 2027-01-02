@@ -3,29 +3,40 @@ import {
   type ApiError,
   controlJob,
   fetchAllJobEvents,
+  fetchAllJobs,
   fetchJobDetail,
   mergeEvents,
   openJobDiff,
   replyToWait,
 } from "../api";
 import { errorText, getReplyableWaits, jobHash, TERMINAL } from "../format";
-import type { JobStatus, ReplyRequest } from "../types";
+import type { JobStatus, JobSummary, ReplyRequest } from "../types";
 import {
   type DeviceInfo,
+  type JobWithDevice,
   type RunEvent,
   EMPTY_DRAFT,
-  type GroupTab,
   type NotFoundState,
   type ViewFilterState,
   type WaitDraft,
 } from "../view-types";
-import { buildOldestWaitMap, buildVisiblePool, filterAndSortJobs, type useDevices } from "./useDevices";
+import {
+  buildOldestWaitMap,
+  buildVisiblePool,
+  countEnded,
+  getActiveDevices,
+  isInView,
+  listOpenJobs,
+  type useDevices,
+} from "./useDevices";
 import type { useResponsiveShell } from "./useResponsiveShell";
 
 export interface SelectionState {
   deviceId: string | null;
   jobId: string | null;
   job: JobStatus | null;
+  /** The job's parent and children. */
+  related: JobSummary[];
   events: RunEvent[];
   eventsTruncated: boolean;
   selectedWaitId: string | null;
@@ -39,6 +50,7 @@ const INITIAL_SELECTION: SelectionState = {
   deviceId: null,
   jobId: null,
   job: null,
+  related: [],
   events: [],
   eventsTruncated: false,
   selectedWaitId: null,
@@ -68,14 +80,19 @@ function clearTransientRefreshError(prev: string | null): string | null {
     : prev;
 }
 
+/** The device a job link is for. Links to this device's own jobs do not name it. */
+const linkedDevice = (devices: DeviceInfo[], deviceId: string | null) =>
+  devices.find((d) => (deviceId ? d.id === deviceId : d.isLocal));
+
+/** Find an open job. Ended jobs are not listed, so only the linked device's own list can rule. */
 function findJobInDevices(
   devices: DeviceInfo[],
   jobId: string,
-  preferredDeviceId: string | null,
+  deviceId: string | null,
 ): DeviceInfo | undefined {
   const hasJob = (dev: DeviceInfo) => dev.jobs.some((j) => j.job_id === jobId);
-  const preferred = devices.find((d) => d.id === preferredDeviceId);
-  return preferred && hasJob(preferred) ? preferred : devices.find(hasJob);
+  const linked = linkedDevice(devices, deviceId);
+  return linked ? [linked].find(hasJob) : devices.find(hasJob);
 }
 
 function invalidUuidNotFound(jobId: string, deviceId: string | null): NotFoundState {
@@ -94,11 +111,13 @@ export function useJobSelection({
   devices,
   shell,
   viewRef,
+  historyJobs,
   onFallbackScope,
 }: {
   devices: ReturnType<typeof useDevices>;
   shell: ReturnType<typeof useResponsiveShell>;
   viewRef: RefObject<ViewFilterState>;
+  historyJobs: JobWithDevice[] | null;
   onFallbackScope: (nextScope: string) => void;
 }) {
   const [selection, setSelection] = useState<SelectionState>(INITIAL_SELECTION);
@@ -109,6 +128,8 @@ export function useJobSelection({
   const [submittingWait, setSubmittingWait] = useState(false);
 
   const selectionRef = useRef<SelectionState>(INITIAL_SELECTION);
+  const historyJobsRef = useRef(historyJobs);
+  historyJobsRef.current = historyJobs;
   const asyncRef = useRef({
     disposed: false,
     detailLoadSeq: 0,
@@ -137,25 +158,42 @@ export function useJobSelection({
     asyncRef.current.unlistedInFlight = null;
   };
 
+  const loadEvents = async (dev: DeviceInfo, jobId: string) => {
+    const { events, truncated } = await fetchAllJobEvents(dev.baseUrl, jobId);
+    if (asyncRef.current.disposed || !isSelected(dev.id, jobId)) return;
+    patch({
+      events: mergeEvents(selectionRef.current.events, events, jobId),
+      eventsTruncated: truncated,
+    });
+  };
+
+  const loadRelated = async (dev: DeviceInfo, jobId: string) => {
+    const fetched = await fetchAllJobs(dev.baseUrl, { related_to: jobId });
+    if (asyncRef.current.disposed || !isSelected(dev.id, jobId)) return;
+    const related = new Map(fetched.map((j) => [j.job_id, j]));
+    // A live update can beat this response. Ended jobs never reopen, and new children can be missing.
+    for (const job of selectionRef.current.related) {
+      const row = related.get(job.job_id);
+      if (!row || TERMINAL.has(job.phase) || job.updated_at > row.updated_at) related.set(job.job_id, job);
+    }
+    patch({ related: [...related.values()] });
+  };
+
   const refreshSelectedJob = async (reloadEvents = false) => {
     const { jobId } = selectionRef.current;
     const dev = selectedDevice();
     const loadId = ++asyncRef.current.detailLoadSeq;
     if (!dev || !jobId) {
-      patch({ job: null, events: [], eventsTruncated: false });
+      patch({ job: null, related: [], events: [], eventsTruncated: false });
       return;
     }
     try {
-      const [, evRes] = await Promise.all([
+      // Each shows its own result, so one that fails does not hide the others.
+      await Promise.all([
         devices.refreshJob(dev.id, jobId),
-        reloadEvents ? fetchAllJobEvents(dev.baseUrl, jobId) : null,
+        reloadEvents ? loadEvents(dev, jobId) : null,
+        loadRelated(dev, jobId),
       ]);
-      if (evRes && !asyncRef.current.disposed && isSelected(dev.id, jobId)) {
-        patch({
-          events: mergeEvents(selectionRef.current.events, evRes.events, jobId),
-          eventsTruncated: evRes.truncated,
-        });
-      }
     } catch (err) {
       if (
         !asyncRef.current.disposed &&
@@ -199,10 +237,11 @@ export function useJobSelection({
     showMobileDetail();
   };
 
-  const resolveUnlistedJob = async (hash: {
-    deviceId: string | null;
-    jobId: string;
-  }): Promise<boolean> => {
+  const resolveUnlistedJob = async (
+    hash: { deviceId: string | null; jobId: string },
+    /** Checked once the lookup is done. If false, a device that is still loading will retry it. */
+    shouldReport: () => boolean = () => true,
+  ): Promise<boolean> => {
     const lookupKey = `${hash.deviceId || ""}:${hash.jobId}`;
     if (asyncRef.current.unlistedInFlight?.key === lookupKey) return false;
     cancelUnlistedLookup();
@@ -210,35 +249,34 @@ export function useJobSelection({
     const controller = new AbortController();
     asyncRef.current.unlistedInFlight = { key: lookupKey, controller };
     const allDevices = devices.getDevices();
-    const preferred = hash.deviceId ? allDevices.find((d) => d.id === hash.deviceId) : null;
-    const candidates = preferred
-      ? [preferred, ...allDevices.filter((d) => d.id !== preferred.id)]
-      : allDevices;
-    const results = await Promise.all(
-      candidates.map(async (dev) => {
-        const timeoutId = window.setTimeout(() => controller.abort(), 5000);
-        try {
-          await fetchJobDetail(dev.baseUrl, hash.jobId, controller.signal);
-          return { dev, found: true as const, status: 200 };
-        } catch (err) {
-          return { dev, found: false as const, status: (err as ApiError).status ?? 0 };
-        } finally {
-          window.clearTimeout(timeoutId);
-        }
-      }),
-    );
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+    const failed: string[] = [];
+    const lookups = allDevices.map(async (dev) => {
+      try {
+        await fetchJobDetail(dev.baseUrl, hash.jobId, signal);
+        return dev;
+      } catch (error) {
+        if ((error as ApiError).status !== 404) failed.push(dev.name);
+        throw error;
+      }
+    });
+    // Copied state can put a job on several devices. Open it on the one the link is for, or else on
+    // the first to answer, without waiting for slow peers.
+    const anyHit = Promise.any(lookups).catch(() => null);
+    const linked = linkedDevice(allDevices, hash.deviceId);
+    const hit = await (linked ? lookups[allDevices.indexOf(linked)].catch(() => anyHit) : anyHit);
+    controller.abort();
     if (asyncRef.current.unlistedInFlight?.controller === controller) {
       asyncRef.current.unlistedInFlight = null;
     }
     if (asyncRef.current.disposed || asyncRef.current.unlistedSeq !== seq) return false;
-    const hit = results.find((r) => r.found);
     if (hit) {
-      await selectJob(hit.dev.id, hash.jobId, { historyMode: "none" });
+      await selectJob(hit.id, hash.jobId, { historyMode: "none" });
       return true;
     }
-    const failed = results.filter((r) => r.status !== 404).map((r) => r.dev.name);
+    if (!shouldReport()) return false;
     showNotFound(
-      results.some((r) => r.status === 404)
+      failed.length < allDevices.length
         ? {
             ...hash,
             heading: "Job not found",
@@ -261,6 +299,15 @@ export function useJobSelection({
     return false;
   };
 
+  const openJobs = (view: ViewFilterState) => {
+    const current = devices.getDevices();
+    return listOpenJobs(
+      buildVisiblePool(current, view.deviceFilter),
+      buildOldestWaitMap(current, view.deviceFilter),
+      view,
+    );
+  };
+
   const maybeAutoSelect = async (): Promise<boolean> => {
     if (selectionRef.current.jobId || selectionRef.current.notFound) return false;
     const currentDevices = devices.getDevices();
@@ -276,29 +323,28 @@ export function useJobSelection({
         await selectJob(match.id, hash.jobId, { historyMode: "none" });
         return true;
       }
-      if (currentDevices.some((d) => !d.loaded)) return false;
-      return resolveUnlistedJob({ deviceId: hash.deviceId, jobId: hash.jobId });
+      return resolveUnlistedJob(
+        { deviceId: hash.deviceId, jobId: hash.jobId },
+        () => devices.getDevices().every((d) => d.loaded),
+      );
     }
 
     const allLoaded = currentDevices.every((d) => d.loaded);
-    const view = viewRef.current;
-    const pool = buildVisiblePool(currentDevices, view.deviceFilter);
-    const waitMap = buildOldestWaitMap(currentDevices, view.deviceFilter);
-    let currentScope = view.scope;
-    let visible = filterAndSortJobs(pool, waitMap, currentScope, view.groupTab, view.sortBy);
+    let visible = historyJobsRef.current ?? openJobs(viewRef.current);
     if (allLoaded && !asyncRef.current.bootFallbackDone) {
       asyncRef.current.bootFallbackDone = true;
-      if (visible.length === 0 && currentScope === "attention" && pool.length > 0) {
-        currentScope = pool.some((j) => !TERMINAL.has(j.phase)) ? "active" : "history";
-        onFallbackScope(currentScope);
-        visible = filterAndSortJobs(pool, waitMap, currentScope, view.groupTab, view.sortBy);
+      if (visible.length === 0 && viewRef.current.scope === "attention") {
+        const active = getActiveDevices(currentDevices, viewRef.current.deviceFilter);
+        if (active.some((d) => d.jobs.some((j) => !TERMINAL.has(j.phase)))) onFallbackScope("active");
+        else if (countEnded(active) > 0) onFallbackScope("history");
+        visible = openJobs(viewRef.current);
       }
     }
     // While devices are still loading, only a job awaiting a reply may claim the detail pane early,
     // so a fast device's failure cannot preempt a slower device's open wait.
     const target = allLoaded
       ? visible[0]
-      : currentScope === "attention"
+      : viewRef.current.scope === "attention"
         ? visible.find((j) => j.phase === "waiting")
         : undefined;
     if (target) {
@@ -311,6 +357,10 @@ export function useJobSelection({
     return false;
   };
 
+  useEffect(() => {
+    if (historyJobs?.length) void maybeAutoSelect();
+  }, [historyJobs]);
+
   const clearSelection = () => {
     asyncRef.current.detailLoadSeq += 1;
     cancelUnlistedLookup();
@@ -319,19 +369,11 @@ export function useJobSelection({
     if (window.location.hash) history.replaceState(null, "", cleanUrl);
   };
 
-  const reconcileSelectionForView = (
-    nextScope: string,
-    nextGroupTab: GroupTab,
-    nextDeviceFilter: string | null,
-  ) => {
-    const currentDevices = devices.getDevices();
-    const nextVisible = filterAndSortJobs(
-      buildVisiblePool(currentDevices, nextDeviceFilter),
-      buildOldestWaitMap(currentDevices, nextDeviceFilter),
-      nextScope,
-      nextGroupTab,
-      viewRef.current.sortBy,
-    );
+  const reconcileSelectionForView = (next: ViewFilterState) => {
+    const { job, deviceId } = selectionRef.current;
+    // The selected job can belong in history without being on the page that loads.
+    if (job && (!next.deviceFilter || next.deviceFilter === deviceId) && isInView(job, next)) return;
+    const nextVisible = openJobs(next);
     if (nextVisible.some((j) => isSelected(j._device.id, j.job_id))) return;
     clearSelection();
     if (nextVisible.length > 0 && window.innerWidth > 860) {
@@ -357,7 +399,7 @@ export function useJobSelection({
     if (currentDevices.length === 0) return;
     if (
       selectionRef.current.jobId === hash.jobId &&
-      (!hash.deviceId || selectionRef.current.deviceId === hash.deviceId)
+      selectionRef.current.deviceId === linkedDevice(currentDevices, hash.deviceId)?.id
     ) {
       showMobileDetail();
       return;
@@ -374,8 +416,13 @@ export function useJobSelection({
       patch({ events: [...events, ev].sort((a, b) => a.seq - b.seq) });
     },
     onJob: (deviceId, job) => {
-      if (!isSelected(deviceId, job.job_id)) return;
       const prev = selectionRef.current;
+      if (prev.deviceId !== deviceId) return;
+      if (job.parent_job_id === prev.jobId || job.job_id === prev.job?.parent_job_id) {
+        patch({ related: [...prev.related.filter((j) => j.job_id !== job.job_id), job] });
+        return;
+      }
+      if (prev.jobId !== job.job_id) return;
       const waits = getReplyableWaits(job);
       const selectedWaitId = waits.some((w) => w.wait_id === prev.selectedWaitId)
         ? prev.selectedWaitId

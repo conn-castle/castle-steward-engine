@@ -1,5 +1,5 @@
-import type { RunEvent } from "./view-types";
-import { SSE_TYPES } from "./format";
+import type { HistoryQuery, RunEvent, StatsOrder } from "./view-types";
+import { SSE_TYPES, TERMINAL } from "./format";
 import type {
   AddDeviceRequest,
   DeviceSummary,
@@ -8,6 +8,8 @@ import type {
   DiscoveredPeer,
   ErrorResponse,
   EvaluationStats,
+  GroupsResponse,
+  GroupSummary,
   HealthResponse,
   JobEventsResponse,
   JobStats,
@@ -19,6 +21,9 @@ import type {
   OpenWait,
   ReplyRequest,
   StatsResponse,
+  StatsSummary,
+  UnfinishedStats,
+  UnfinishedStatsResponse,
   WaitsResponse,
   WorkflowDescription,
   WorkflowsResponse,
@@ -85,24 +90,66 @@ export async function copyToClipboard(text: string): Promise<void> {
   if (!ok) throw new Error("Clipboard copy failed");
 }
 
-export async function fetchAllJobs(
-  baseUrl: string,
-): Promise<{ jobs: JobSummary[]; truncated: boolean }> {
-  const byId = new Map<string, JobSummary>();
-  let truncated = false;
-  for (let page = 0; page < 20; page++) {
-    const res = await api<JobsResponse>(
-      "GET",
-      `/api/jobs?limit=500&offset=${page * 500}`,
-      undefined,
-      baseUrl,
-    );
-    const batch = res.jobs;
-    for (const job of batch) byId.set(job.job_id, job);
-    if (batch.length < 500) return { jobs: [...byId.values()], truncated: false };
-    truncated = true;
+/** Rows in one page of history or statistics. */
+export const PAGE_SIZE = 50;
+
+export interface PageRequest {
+  offset: number;
+  limit: number;
+  /** The time to show the list as of, or `null` for now. */
+  asOf: string | null;
+  signal: AbortSignal;
+}
+
+export interface ServerPage<T> {
+  rows: T[];
+  /** Every matching row on the server. */
+  total: number;
+  /** The server time these rows describe. Later pages send it, so changes do not shift them. */
+  asOf: string;
+}
+
+type Query = Record<string, string | number | boolean | null>;
+
+function withQuery(path: string, params: Query): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== null) query.set(key, String(value));
   }
-  return { jobs: [...byId.values()], truncated };
+  return `${path}?${query}`;
+}
+
+async function fetchJobs(baseUrl: string, query: Query, signal?: AbortSignal): Promise<ServerPage<JobSummary>> {
+  const res = await api<JobsResponse>("GET", withQuery("/api/jobs", query), undefined, baseUrl, signal);
+  if (res.total == null) throw new Error("Missing /api/jobs total");
+  return { rows: res.jobs, total: res.total, asOf: res.as_of };
+}
+
+/** Load open or related jobs as of the first page, whose total lets the rest load together. */
+export async function fetchAllJobs(baseUrl: string, filter: { ended: false } | { related_to: string }) {
+  const limit = 500;
+  const first = await fetchJobs(baseUrl, { ...filter, limit, offset: 0 });
+  const rest = [];
+  for (let offset = limit; offset < first.total; offset += limit) {
+    rest.push(fetchJobs(baseUrl, { ...filter, limit, offset, as_of: first.asOf }));
+  }
+  const jobs = [first, ...await Promise.all(rest)].flatMap((page) => page.rows);
+  // Later pages still list the jobs that have ended since the first one.
+  return "ended" in filter ? jobs.filter((job) => !TERMINAL.has(job.phase)) : jobs;
+}
+
+export function fetchEndedJobs(
+  baseUrl: string,
+  query: HistoryQuery,
+  { offset, limit, asOf, signal }: PageRequest,
+) {
+  // A sleeping peer can look live while never answering. Do not let it hold up the others.
+  const limited = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  return fetchJobs(baseUrl, { ended: true, ...query, offset, limit, as_of: asOf }, limited);
+}
+
+export async function fetchGroups(baseUrl: string): Promise<GroupSummary[]> {
+  return (await api<GroupsResponse>("GET", "/api/groups", undefined, baseUrl)).groups;
 }
 
 export async function fetchDeviceHealth(baseUrl: string): Promise<HealthResponse | null> {
@@ -242,40 +289,79 @@ export function openWaitReview(
   );
 }
 
+/** The evaluation kind that Statistics shows and sorts by. */
+export const RETROSPECTIVE = "pr_retrospective";
+
+type StatsScope = { group: string | null; since: string | null; search: string | null };
+
+/** Totals for the jobs that had ended by `asOf`. */
+export function fetchStatsSummary(
+  baseUrl: string,
+  scope: StatsScope,
+  asOf: string,
+  signal: AbortSignal,
+): Promise<StatsSummary> {
+  const path = withQuery("/api/stats/summary", { ...scope, as_of: asOf });
+  return api("GET", path, undefined, baseUrl, signal);
+}
+
 export async function fetchStats(
   baseUrl: string,
-  filters: { group: string | null; since: string | null },
-  signal?: AbortSignal,
-): Promise<JobStats[]> {
-  const params = new URLSearchParams();
-  if (filters.group) params.set("group", filters.group);
-  if (filters.since) params.set("since", filters.since);
-  const query = params.toString();
-  const res = await api<StatsResponse>(
-    "GET",
-    `/api/stats${query ? `?${query}` : ""}`,
-    undefined,
-    baseUrl,
-    signal,
-  );
+  query: Partial<StatsScope & StatsOrder> & ({ ended: true } | { job_ids: string }),
+  { signal, asOf, offset, limit }: PageRequest,
+): Promise<ServerPage<JobStats>> {
+  const path = withQuery("/api/stats", {
+    ...query,
+    rating_kind: query.sort === "rating" ? RETROSPECTIVE : null,
+    as_of: asOf,
+    offset,
+    limit,
+  });
+  const res = await api<StatsResponse>("GET", path, undefined, baseUrl, signal);
   if (!Array.isArray(res?.stats)) throw new Error("Malformed /api/stats response");
-  return res.stats.map((job) => {
+  for (const job of res.stats) {
     if (!isObj(job)) throw new Error("Malformed /api/stats row");
-    // Older peers omit evaluations. Explicit null or invalid ratings are peer errors.
-    const { evaluations = [] } = job;
-    if (!Array.isArray(evaluations) || !evaluations.every(isEvaluation)) {
+    if (!Array.isArray(job.evaluations) || !job.evaluations.every(isEvaluation)) {
       throw new Error("Malformed /api/stats evaluations");
     }
-    const { triage_follow_up_ids = [], is_triage_follow_up = false } = job;
     if (
-      !Array.isArray(triage_follow_up_ids) ||
-      !triage_follow_up_ids.every((id) => typeof id === "string") ||
-      typeof is_triage_follow_up !== "boolean" ||
-      (is_triage_follow_up && typeof job.parent_job_id !== "string")
+      !Array.isArray(job.triage_follow_up_ids) ||
+      !job.triage_follow_up_ids.every((id) => typeof id === "string") ||
+      typeof job.is_triage_follow_up !== "boolean" ||
+      (job.is_triage_follow_up && typeof job.parent_job_id !== "string")
     ) {
       throw new Error("Malformed /api/stats triage links");
     }
-    return { ...job, evaluations, triage_follow_up_ids, is_triage_follow_up };
+  }
+  return { rows: res.stats, total: res.total, asOf: res.as_of };
+}
+
+/** What to search, sort and total for every unfinished job. `fetchUnfinishedDetails` has the rest. */
+export function fetchUnfinishedStats(
+  baseUrl: string,
+  scope: Omit<StatsScope, "search">,
+  signal: AbortSignal,
+): Promise<UnfinishedStatsResponse> {
+  const path = withQuery("/api/stats/unfinished", { ...scope, rating_kind: RETROSPECTIVE });
+  return api("GET", path, undefined, baseUrl, signal);
+}
+
+/** The full rows of `listed`, keeping its order and the values it had at `asOf`. */
+export async function fetchUnfinishedDetails(
+  baseUrl: string,
+  listed: UnfinishedStats[],
+  asOf: string,
+  signal: AbortSignal,
+): Promise<(JobStats & UnfinishedStats)[]> {
+  if (listed.length === 0) return [];
+  const query = { job_ids: listed.map((job) => job.job_id).join() };
+  const page = { offset: 0, limit: listed.length, asOf, signal };
+  const { rows } = await fetchStats(baseUrl, query, page);
+  const details = new Map(rows.map((job) => [job.job_id, job]));
+  return listed.map((job) => {
+    const detail = details.get(job.job_id);
+    if (!detail) throw new Error(`No statistics for job ${job.job_id}`);
+    return { ...detail, ...job };
   });
 }
 

@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import batched
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Unpack, cast
 from uuid import UUID, uuid4
 
 from langgraph.errors import GraphDrained
@@ -59,7 +59,13 @@ from castle_steward_engine.sdk.waits import (
     validate_wait_reply,
 )
 from castle_steward_engine.sdk.workflow import Workflow, load_workflow, load_workflows
-from castle_steward_engine.stats import ACTIVITY_EVENT_TYPES, JobStats, derive_job_stats
+from castle_steward_engine.stats import (
+    ACTIVITY_EVENT_TYPES,
+    JobStats,
+    StatsSummary,
+    UnfinishedStats,
+    derive_job_activity,
+)
 from castle_steward_engine.status import (
     ActiveTurnInfo,
     CheckpointSummary,
@@ -67,6 +73,9 @@ from castle_steward_engine.status import (
     CompatibilityIssue,
     DesiredState,
     DrainReason,
+    JobActivity,
+    JobFilters,
+    JobSort,
     JobStatus,
     PendingWait,
     Phase,
@@ -943,39 +952,100 @@ class Engine:
     def stats(
         self,
         *,
-        group: str | None = None,
-        workflow: str | None = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        sort: JobSort = JobSort.CREATED,
+        descending: bool = True,
+        rating_kind: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        **filters: Unpack[JobFilters],
     ) -> list[JobStats]:
-        """Derive statistics rows, newest first, for jobs created in `[since, until)`."""
-        now = datetime.now(UTC)
+        """Derive a statistics row for each matching job.
+
+        Sorting by engine time or human wait puts unfinished jobs last, since theirs still change.
+        """
+        if sort in (JobSort.ENGINE_TIME, JobSort.HUMAN_WAIT):
+            self._derive_activity(self.store.missing_activity(**filters))
         jobs = self.store.list_job_snapshots(
-            group=group, workflow=workflow, since=since, until=until
+            sort=sort,
+            descending=descending,
+            rating_kind=rating_kind,
+            limit=limit,
+            offset=offset,
+            **filters,
         )
-        rows: list[JobStats] = []
+        job_ids = [job.job_id for job, _ in jobs]
+        evaluations = self.store.list_evaluations(job_ids, as_of=filters.get("as_of"))
+        activity = self.store.saved_activity(job_ids)
+        activity |= self._derive_activity(
+            (job.job_id, job.phase, job.ended_at) for job, _ in jobs if job.job_id not in activity
+        )
+        # A row's parent can be outside this page.
+        parent_ids = {job.parent_job_id for job, _ in jobs if job.parent_job_id}
+        follow_ups = self.store.spawned_jobs(parent_ids.union(job_ids), "spawn_triage_jobs")
+        return [
+            JobStats(
+                **dict(job),
+                **dict(activity[job.job_id]),
+                evaluations=evaluations.get(job.job_id, []),
+                is_triage_follow_up=job.parent_job_id is not None
+                and job.job_id in follow_ups.get(job.parent_job_id, ()),
+                triage_follow_up_ids=tuple(follow_ups.get(job.job_id, ())),
+                workflow_stats=self._workflow_stats(record),
+            )
+            for job, record in jobs
+        ]
+
+    def unfinished_stats(
+        self, *, rating_kind: str, **filters: Unpack[JobFilters]
+    ) -> list[UnfinishedStats]:
+        """Summarize every matching unfinished job. `stats` adds the details, which can be large."""
+        filters["ended"] = False
+        jobs = self.store.list_job_snapshots(**filters)
+        activity = self._derive_activity((job.job_id, job.phase, job.ended_at) for job, _ in jobs)
+        ratings = self.store.average_ratings(rating_kind, **filters)
+        return [
+            UnfinishedStats(
+                **dict(activity[job.job_id]),
+                job_id=job.job_id,
+                workflow=job.workflow,
+                group=job.group,
+                title=job.title,
+                phase=job.phase,
+                created_at=job.created_at,
+                cost_usd=job.cost_usd,
+                rating=ratings.get(job.job_id),
+                flags=[
+                    name
+                    for name, value in (self._workflow_stats(record) or {}).items()
+                    if value is True
+                ],
+            )
+            for job, record in jobs
+        ]
+
+    def stats_summary(self, **filters: Unpack[JobFilters]) -> StatsSummary:
+        """Total the statistics of every matching ended job. Unfinished jobs still change."""
+        self._derive_activity(self.store.missing_activity(**filters))
+        return self.store.ended_stats_summary(**filters)
+
+    def _derive_activity(
+        self, jobs: Iterable[tuple[UUID, Phase, str | None]]
+    ) -> dict[UUID, JobActivity]:
+        """Replay activity events, saving only ended jobs, whose totals can no longer change."""
+        now = datetime.now(UTC)
+        activity: dict[UUID, JobActivity] = {}
         for batch in batched(jobs, _STATS_BATCH_SIZE, strict=False):
-            job_ids = [job.job_id for job, _ in batch]
-            # Include parents outside the requested window or batch.
-            parent_ids = {job.parent_job_id for job, _ in batch if job.parent_job_id}
-            follow_ups = self.store.spawned_jobs(parent_ids.union(job_ids), "spawn_triage_jobs")
-            evaluations = self.store.list_evaluations(job_ids)
-            events = self.store.event_payloads_for_jobs(job_ids, types=ACTIVITY_EVENT_TYPES)
-            for job, record in batch:
-                rows.append(
-                    derive_job_stats(
-                        job,
-                        map(parse_run_event, events.pop(job.job_id, ())),
-                        now=now,
-                        workflow_stats=self._workflow_stats(record),
-                        evaluations=evaluations.pop(job.job_id, None),
-                        is_triage_follow_up=job.parent_job_id is not None
-                        and job.job_id in follow_ups.get(job.parent_job_id, ()),
-                        triage_follow_up_ids=tuple(follow_ups.get(job.job_id, ())),
-                    )
+            payloads = self.store.event_payloads_for_jobs(
+                [jid for jid, _, _ in batch], types=ACTIVITY_EVENT_TYPES
+            )
+            for jid, phase, ended_at in batch:
+                activity[jid] = derive_job_activity(
+                    map(parse_run_event, payloads.pop(jid, ())),
+                    phase=phase,
+                    now=datetime.fromisoformat(ended_at) if ended_at else now,
                 )
-            del events, evaluations
-        return rows
+            self.store.save_activity({jid: activity[jid] for jid, _, end in batch if end})
+        return activity
 
     def check_active_jobs(self) -> CheckResult:
         """Verify every owned active job's checkpoint loads cleanly against current code."""

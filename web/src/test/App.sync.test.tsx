@@ -1,7 +1,8 @@
 import { locks } from "node:worker_threads";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { useDevices } from "../hooks/useDevices";
 import type { JobStatus, RunEvent } from "../types";
 import { makeJob, makeWaitJob, textWait, workflowDefaults } from "./fixtures";
 import { jsonResponse, mockDashboard } from "./dashboard";
@@ -140,6 +141,65 @@ describe("App live updates", () => {
     await releaseSlowDetail({ ...b, ...waiting });
     expect(screen.getByRole("heading", { name: "Job B" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
+  });
+
+  it("shows a peer as offline while its refreshes fail, and retries them without an event", async () => {
+    vi.useFakeTimers();
+    const after = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const peer = { device_id: "rem", name: "Peer", url: "https://peer.example.ts.net" };
+    let job = makeJob("22222222-2222-4222-8222-222222222223", "Peer wait", {
+      phase: "waiting",
+      pending_waits: [{ wait_id: "w1", node: "ask", opened_at: "2026-01-01T00:00:05Z", wait: textWait("Proceed?") }],
+    });
+    let down = true;
+    const { instances } = mockDashboard({
+      devices: [peer],
+      get peerJobs() { return [job]; },
+      respond(url) {
+        if (down && url.startsWith(`${peer.url}/api/jobs`)) return jsonResponse({ message: "busy" }, 500);
+      },
+    });
+    render(<App />);
+    await after(200);
+    // A resumed stream sends no ready event. The refresh fails again.
+    act(() => {
+      instances[1].onerror?.();
+      instances[1].onopen?.();
+    });
+    await after(200);
+    screen.getByTitle(/peer.* \(offline\)/);
+    down = false;
+    await after(5200);
+    screen.getByTitle(/peer.* \(live\)/);
+    screen.getByText("Proceed?");
+
+    down = true;
+    job = { ...job, title: "Renamed" };
+    instances[1].emit("job_warning", JSON.stringify({ seq: 1, job_id: job.job_id, ts: job.updated_at, type: "job_warning" }));
+    await after(200);
+    down = false;
+    await after(5200);
+    screen.getByRole("heading", { name: "Renamed" });
+  });
+
+  it("drops ended jobs and keeps the newest group counts when responses cross", async () => {
+    const jobs = [1, 2].map((n) => makeJob(`66666666-6666-4666-8666-66666666666${n}`, `Job ${n}`));
+    const { instances, fetched, hold } = mockDashboard({ jobs });
+    const { result } = renderHook(() => useDevices());
+    await waitFor(() => expect(result.current.devices[0]?.jobs).toHaveLength(2));
+    const finish = async (job: JobStatus) => {
+      const release = hold("GET /api/groups");
+      fetched.length = 0;
+      job.phase = "completed";
+      act(() => instances[0].emit("job_completed", JSON.stringify({ seq: 1, job_id: job.job_id, type: "job_completed" })));
+      await waitFor(() => expect(fetched).toContain("GET /api/groups"));
+      return (ended_jobs: number) => release({ groups: [{ name: "repo", ended_jobs }] });
+    };
+    const releaseFirst = await finish(jobs[0]);
+    const releaseSecond = await finish(jobs[1]);
+    await releaseSecond(2);
+    await releaseFirst(1);
+    expect(result.current.devices[0]).toMatchObject({ jobs: [], groups: [{ name: "repo", ended_jobs: 2 }] });
   });
 
   it("reconciles delayed mutations, retries failed job/workflow/event syncs, and isolates errors and unlisted jobs", async () => {
@@ -399,9 +459,6 @@ describe("App live updates", () => {
     await emit(0, 1, "job_waiting");
     await releaseRefresh({ status: "ok", latest_event_id: 1, version: "0.1.9", draining_for: null });
     Object.assign(local, { phase: "pausing", last_error: "boom" }); // Failed, but still holding the job lock.
-    await emit(0, 0, "ready");
-    // A truncated list proves nothing about jobs it omits, which can still alert.
-    jobs.splice(0, 1, ...Array(500).fill(makeJob("other", "Other job")));
     await emit(0, 0, "ready");
     expect(Notify.mock.instances[0].close).not.toHaveBeenCalled();
     await emit(0, 2, "job_failed");

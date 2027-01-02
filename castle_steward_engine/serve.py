@@ -14,14 +14,24 @@ import subprocess
 import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
@@ -32,7 +42,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -66,8 +76,15 @@ from castle_steward_engine.errors import (
 from castle_steward_engine.review_bridge import ReviewBridge
 from castle_steward_engine.sdk.graph import WorkflowDescription
 from castle_steward_engine.sdk.waits import NonBlankStr, is_safe_artifact_name
-from castle_steward_engine.stats import JobStats
-from castle_steward_engine.status import JobSummary, OpenWait, Phase
+from castle_steward_engine.stats import JobStats, UnfinishedStats
+from castle_steward_engine.status import (
+    GroupSummary,
+    JobFilters,
+    JobSort,
+    JobSummary,
+    OpenWait,
+    Phase,
+)
 from castle_steward_engine.supervisor import Supervisor
 from castle_steward_engine.update import (
     DEFAULT_RELEASE_URL,
@@ -188,8 +205,14 @@ class WorkflowsResponse(_Response):
 
 class JobsResponse(_Response):
     jobs: list[JobSummary]
+    total: int | None  # every matching job, or `None` when filtering by phase
+    as_of: datetime  # send it back for the next pages, so later changes do not shift them
     limit: int
     offset: int
+
+
+class GroupsResponse(_Response):
+    groups: list[GroupSummary]
 
 
 class JobEventsResponse(_Response):
@@ -206,6 +229,15 @@ class WaitsResponse(_Response):
 
 class StatsResponse(_Response):
     stats: list[JobStats]
+    total: int  # every matching job
+    as_of: datetime  # send it back for the next pages, so later changes do not shift them
+
+
+class UnfinishedStatsResponse(_Response):
+    """Every match at once, since these values keep changing and pages would not agree."""
+
+    jobs: list[UnfinishedStats]
+    as_of: datetime
 
 
 class LauncherResponse(_Response):
@@ -250,14 +282,36 @@ class UpdateCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class _JobsQuery(BaseModel):
+_SearchText = Annotated[str, Field(max_length=200)]
+# Separated by commas, because a repeated query parameter keeps only its last value.
+_JobIds = Annotated[list[UUID], BeforeValidator(lambda raw: raw.split(",")), Field(max_length=500)]
+
+
+class _SortedQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    ended: bool | None = None
+    sort: JobSort = JobSort.CREATED
+    descending: bool = True
+    offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _sort_final_values(self) -> Self:
+        if self.sort != JobSort.CREATED and not self.ended:
+            raise ValueError(f"sort={self.sort} needs ended=true, since unfinished jobs change")
+        return self
+
+
+class _JobsQuery(_SortedQuery):
     phase: Phase | None = None
     group: str | None = None
     workflow: str | None = None
+    search: _SearchText | None = None
+    as_of: AwareDatetime | None = None
+    related_to: UUID | None = None
+    # The other orders need activity that this endpoint does not derive.
+    sort: Literal[JobSort.CREATED, JobSort.UPDATED, JobSort.COST] = JobSort.CREATED
     limit: int = Field(default=100, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
 
 
 class _WaitsQuery(BaseModel):
@@ -267,13 +321,29 @@ class _WaitsQuery(BaseModel):
     workflow: str | None = None
 
 
-class _StatsQuery(BaseModel):
+class _UnfinishedStatsQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    group: str | None = None
+    since: AwareDatetime | None = None
+    rating_kind: str  # the evaluations to average
+
+
+class _StatsSummaryQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     group: str | None = None
     workflow: str | None = None
+    search: _SearchText | None = None
     since: AwareDatetime | None = None
     until: AwareDatetime | None = None
+    as_of: AwareDatetime | None = None
+
+
+class _StatsQuery(_StatsSummaryQuery, _SortedQuery):
+    job_ids: _JobIds | None = None
+    rating_kind: str | None = None  # the evaluations that `sort=rating` averages
+    limit: int | None = Field(default=None, ge=1, le=500)
 
 
 class _JobEventsQuery(BaseModel):
@@ -373,8 +443,11 @@ def _read_job_artifact(supervisor: Supervisor, job_id: UUID, name: str) -> str:
     return f"{text}\n\n[Truncated at {_MAX_ARTIFACT_VIEW_BYTES // 1024} KiB]" if truncated else text
 
 
-def _json(payload: BaseModel, status_code: int = 200) -> JSONResponse:
-    return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
+def _json(payload: BaseModel, status_code: int = 200) -> Response:
+    # Encoding in Pydantic is several times faster than `JSONResponse`, which blocks the event loop.
+    return Response(
+        payload.model_dump_json(), status_code=status_code, media_type="application/json"
+    )
 
 
 def _json_error_handler(status_code: int) -> Any:
@@ -571,15 +644,24 @@ class _ApiHandlers:
 
     async def get_jobs(self, request: Request) -> Response:
         query = _validate_query(_JobsQuery, request)
-        jobs = await run_in_threadpool(
-            self._supervisor.list_jobs,
-            phase=query.phase,
-            group=query.group,
-            workflow=query.workflow,
-            limit=query.limit,
-            offset=query.offset,
+        as_of = query.as_of or datetime.now(UTC)
+        params = {**dict(query), "as_of": as_of}
+        jobs = await run_in_threadpool(self._supervisor.list_jobs, **params)
+        # Only per-job locks can tell some phases apart, so counting them would read every open job.
+        total = await self._count_jobs(params) if query.phase is None else None
+        return _json(
+            JobsResponse(
+                jobs=jobs, total=total, as_of=as_of, limit=query.limit, offset=query.offset
+            )
         )
-        return _json(JobsResponse(jobs=jobs, limit=query.limit, offset=query.offset))
+
+    async def _count_jobs(self, params: dict[str, Any]) -> int:
+        filters = {key: params[key] for key in JobFilters.__annotations__ if key in params}
+        return await run_in_threadpool(self._supervisor.count_jobs, **filters)
+
+    async def get_groups(self, _request: Request) -> Response:
+        groups = await run_in_threadpool(self._supervisor.list_groups)
+        return _json(GroupsResponse(groups=groups))
 
     async def post_jobs(self, request: Request) -> Response:
         payload = await _validate_body(CreateJobRequest, request)
@@ -693,14 +775,23 @@ class _ApiHandlers:
 
     async def get_stats(self, request: Request) -> Response:
         query = _validate_query(_StatsQuery, request)
-        rows = await run_in_threadpool(
-            self._supervisor.stats,
-            group=query.group,
-            workflow=query.workflow,
-            since=query.since,
-            until=query.until,
+        as_of = query.as_of or datetime.now(UTC)
+        params = {**dict(query), "as_of": as_of}
+        rows = await run_in_threadpool(self._supervisor.stats, **params)
+        total = await self._count_jobs(params)
+        return _json(StatsResponse(stats=rows, total=total, as_of=as_of))
+
+    async def get_unfinished_stats(self, request: Request) -> Response:
+        query = _validate_query(_UnfinishedStatsQuery, request)
+        as_of = datetime.now(UTC)
+        jobs = await run_in_threadpool(
+            self._supervisor.unfinished_stats, **dict(query), as_of=as_of
         )
-        return _json(StatsResponse(stats=rows))
+        return _json(UnfinishedStatsResponse(jobs=jobs, as_of=as_of))
+
+    async def get_stats_summary(self, request: Request) -> Response:
+        query = _validate_query(_StatsSummaryQuery, request)
+        return _json(await run_in_threadpool(self._supervisor.stats_summary, **dict(query)))
 
     async def _stream_events(self, request: Request) -> AsyncIterator[dict[str, str]]:
         loop, wake_event = asyncio.get_running_loop(), asyncio.Event()
@@ -823,8 +914,11 @@ def create_app(
             )
             for action in ("pause", "resume", "abandon")
         ),
+        Route("/api/groups", handlers.get_groups, methods=["GET"]),
         Route("/api/waits", handlers.get_waits, methods=["GET"]),
         Route("/api/stats", handlers.get_stats, methods=["GET"]),
+        Route("/api/stats/unfinished", handlers.get_unfinished_stats, methods=["GET"]),
+        Route("/api/stats/summary", handlers.get_stats_summary, methods=["GET"]),
         Route("/api/events", handlers.get_events, methods=["GET"]),
         Mount("/", app=_RevalidatingStaticFiles(directory=_UI_DIR, html=True)),
     ]

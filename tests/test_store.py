@@ -6,10 +6,14 @@ import json
 import logging
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
+from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
+from statistics import mean
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -52,9 +56,11 @@ from castle_steward_engine.sdk.waits import (
     parse_wait,
     validate_wait_reply,
 )
+from castle_steward_engine.stats import JobStats
 from castle_steward_engine.status import (
     CheckpointSummary,
     DesiredState,
+    JobSort,
     TurnStatus,
     parse_checkpoint_summary,
 )
@@ -436,12 +442,236 @@ def test_waits_and_replies_are_recorded_only_with_their_events(tmp_path: Path) -
         assert recorded == ["job_created", "wait_opened", "reply_recorded"]
 
 
-def _query_params(store: Store) -> list[tuple[Any, ...]]:
-    queries: list[tuple[Any, ...]] = []
+def _rating(score: int, rater: str = "a", kind: str = "r") -> Evaluation:
+    return Evaluation(
+        kind=kind,
+        rubric_version=1,
+        rater=rater,
+        agent=AgentSpec(agent="codex", model="m"),
+        scores={"x": score, "y": 5} if rater == "a" else {"x": score},
+        summary="ok",
+    )
+
+
+def _average(row: JobStats) -> float | None:
+    return mean(mean(e.scores.values()) for e in row.evaluations) if row.evaluations else None
+
+
+def _seed_stats_jobs(store: Store) -> list[UUID]:
+    """Add 12 jobs: every third is abandoned, and the last three stay open."""
+    ids = [uuid4() for _ in range(12)]
+    for n, jid in enumerate(ids):
+        parent = ids[0] if n in (3, 4) else None
+        add_job(store, jid, group_name=f"g{n % 2}", parent_job_id=parent)
+        store.append_event(jid, JobEvent, type="job_started")
+        summary = CheckpointSummary(workflow_stats={"merged": n % 4 < 2})
+        store.save_checkpoint_summary(jid, summary)
+        store.create_turn(
+            TurnRecord(
+                job_id=jid,
+                turn_key="k",
+                attempt=1,
+                turn_index=0,
+                status=TurnStatus.COMPLETED,
+                node="go",
+                session_name="lead",
+                al_handle="h",
+                al_invocation_id="i",
+                prompt_path="p",
+                created_at=datetime.now(UTC).isoformat(),
+                cost_usd=n / 4,
+            )
+        )
+        store.sync_evaluations(jid, [_rating(n, rater) for rater in "ab"[: n % 3]])
+        if n % 3 == 0:
+            active = (DesiredState.ACTIVE,)
+            store.transition_desired_state(jid, DesiredState.ABANDONED, allowed_from=active)
+        if n < 9:
+            store.mark_ended(jid, expected_desired_states=tuple(DesiredState))
+    store.set_last_error(ids[10], "boom")
+    return ids
+
+
+@pytest.mark.parametrize("scope", [{}, {"group": "g1"}, {"workflow": "other"}])
+def test_stats_summary_totals_match_rows(tmp_path: Path, scope: dict[str, Any]) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        total = engine.stats_summary(**scope)
+        rows = engine.stats(ended=True, **scope)
+        assert total.cost_usd == (sum(r.cost_usd or 0 for r in rows) if rows else None)
+        assert total.engine_seconds == pytest.approx(sum(r.engine_seconds for r in rows))
+        assert all(r.engine_seconds > 0 for r in rows)
+        assert {p.phase: p.jobs for p in total.phases} == Counter(r.phase for r in rows)
+        for phase in total.phases:
+            assert phase.flags == (
+                {"merged": 1} if phase.phase == Phase.ABANDONED and not scope else {}
+            )
+        rated = [score for r in rows if (score := _average(r)) is not None]
+        if rated:
+            (rating,) = total.evaluations
+            assert (rating.kind, rating.jobs) == ("r", len(rated))
+            assert rating.average == pytest.approx(mean(rated))
+        else:
+            assert not total.evaluations
+        if not scope:
+            assert [r.job_id for r in engine.stats(limit=5, offset=2)] == ids[::-1][2:7]
+
+
+def test_stats_pages_follow_one_order_across_every_job(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        for sort, descending in product(JobSort, (True, False)):
+            query: dict[str, Any] = {"ended": True, "sort": sort, "descending": descending}
+            rows = engine.stats(**query)
+            values = [
+                {
+                    JobSort.CREATED: row.created_at,
+                    JobSort.UPDATED: row.updated_at,
+                    JobSort.COST: row.cost_usd,
+                    JobSort.ENGINE_TIME: row.engine_seconds,
+                    JobSort.HUMAN_WAIT: row.human_wait_seconds,
+                    JobSort.RATING: _average(row),
+                }[sort]
+                for row in rows
+            ]
+            known = [v for v in values if v is not None]
+            assert values == sorted(known, reverse=descending) + [None] * (len(rows) - len(known))
+            assert {row.job_id for row in rows} == set(ids[:9])
+            for offset in (0, 5):
+                assert engine.stats(limit=5, offset=offset, **query) == rows[offset : offset + 5]
+
+
+def test_as_of_keeps_ended_rows_and_totals_while_jobs_change(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        as_of = datetime.now(UTC)
+
+        def view() -> list[Any]:
+            rows = [engine.stats(ended=True, sort=sort, as_of=as_of) for sort in JobSort]
+            unfinished = {row.job_id for row in engine.stats(ended=False, as_of=as_of)}
+            return [rows, engine.stats_summary(as_of=as_of), unfinished]
+
+        before = view()
+        assert before[2] == set(ids[9:])
+        add_job(engine.store)
+        engine.store.mark_ended(ids[11])
+        engine.store.append_event(ids[11], JobEvent, type="job_completed")
+        assert view() == before
+        assert engine.stats_summary() != before[1]
+
+        # A late final event cannot change the time, even on a fresh replay.
+        engine.store.append_event(ids[2], JobEvent, type="job_completed")
+        with engine.store.db_engine.begin() as conn:
+            conn.exec_driver_sql("DELETE FROM job_activity")
+        assert view() == before
+
+
+def test_unfinished_stats_agree_with_full_rows_as_of_one_time(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        as_of = datetime.now(UTC)
+        listed = engine.unfinished_stats(rating_kind="r", as_of=as_of)
+        assert [job.job_id for job in listed] == ids[:8:-1]
+        full = engine.stats(job_ids=ids[9:], as_of=as_of)
+        for job, row in zip(listed, full, strict=True):
+            assert (job.job_id, job.phase, job.cost_usd) == (row.job_id, row.phase, row.cost_usd)
+            assert job.rating == _average(row)
+            assert job.flags == (["merged"] if (row.workflow_stats or {})["merged"] else [])
+        engine.store.sync_evaluations(ids[11], [_rating(1, "late")])
+        again = engine.unfinished_stats(rating_kind="r", as_of=as_of)
+        assert [job.rating for job in again] == [job.rating for job in listed]
+        later = engine.stats(job_ids=ids[9:], as_of=as_of)
+        assert [row.evaluations for row in later] == [row.evaluations for row in full]
+
+
+def test_malformed_workflow_stats_lose_only_their_own_flags(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = _seed_stats_jobs(engine.store)
+        before = engine.stats_summary()
+        with engine.store.db_engine.begin() as conn:
+            conn.exec_driver_sql(
+                """UPDATE jobs SET checkpoint_summary_json = '{"workflow_stats": [true]}'
+                WHERE job_id = ?""",
+                (ids[0].hex,),
+            )
+        flags = {p.phase: p.flags.get("merged", 0) for p in engine.stats_summary().phases}
+        expected = {p.phase: p.flags.get("merged", 0) for p in before.phases}
+        assert flags == {**expected, Phase.ABANDONED: expected[Phase.ABANDONED] - 1}
+
+
+def test_rating_order_uses_only_the_requested_kind(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        ids = [add_job(engine.store) for _ in range(3)]
+        for jid, kind, score in ((ids[0], "other", 10), (ids[1], "retro", 3), (ids[2], "retro", 7)):
+            engine.store.sync_evaluations(jid, [_rating(score, kind=kind)])
+        rows = engine.stats(sort=JobSort.RATING, rating_kind="retro")
+        assert [row.job_id for row in rows] == [ids[2], ids[1], ids[0]]
+
+
+def test_search_matches_every_word_literally(tmp_path: Path) -> None:
+    with closing(Store(tmp_path)) as store:
+        fix = add_job(store, title="Équipe: Fix 100% CPU", group_name="repo-a", workflow="code")
+        docs = add_job(store, title="Update docs", group_name="repo-a", workflow="ship")
+        untitled = add_job(store, group_name="repo-b", workflow="code")
+        for search, expected in (
+            ("", {fix, docs, untitled}),
+            ("fix", {fix}),
+            ("REPO-A ship", {docs}),
+            ("repo-a missing", set()),
+            ("0%", {fix}),
+            ("_", set()),
+            ("équipe", {fix}),
+            ("--- repo", set()),
+            ("-", {fix, docs, untitled}),  # every group has one
+            ("- code-", set()),
+            (str(untitled)[:13], {untitled}),
+        ):
+            assert {j.job_id for j in store.list_jobs(search=search)} == expected, search
+            assert store.count_jobs(search=search) == len(expected)
+
+
+def test_dashboard_lists_filter_jobs_without_reading_every_row(tmp_path: Path) -> None:
+    with Engine(state_dir=tmp_path, workflows={}) as engine:
+        store = engine.store
+        ids = _seed_stats_jobs(store)
+        statements = _queries(store)
+        ended = store.list_jobs(ended=True, sort=JobSort.UPDATED, limit=4)
+        assert [j.job_id for j in ended] == ids[8:4:-1]
+        assert [j.job_id for j in store.list_jobs(ended=False)] == ids[:8:-1]
+        assert {j.job_id for j in store.list_jobs(related_to=ids[0])} == {ids[3], ids[4]}
+        assert [j.job_id for j in store.list_jobs(related_to=ids[3])] == [ids[0]]
+        assert [(g.name, g.ended_jobs) for g in store.list_groups()] == [("g0", 5), ("g1", 4)]
+        store.list_jobs(limit=1)
+        assert store.count_jobs(ended=True, search="g0") == 5
+        store.list_active_jobs()
+        store.list_open_waits()
+        engine.stats_summary()
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            steps = [
+                row[3]
+                for sql, params in statements
+                if sql.startswith("SELECT")
+                for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)
+            ]
+        scans = [step for step in steps if re.match(r"SCAN (jobs|waits|turns|events)\b", step)]
+        assert scans and all("INDEX" in step for step in scans), scans
+
+        # The API always sends `as_of`. Counting open jobs must not read the ended ones.
+        statements.clear()
+        assert store.count_jobs(ended=False, as_of=datetime.now(UTC)) == 3
+        ((sql, params),) = statements
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+        assert any("ix_jobs_open (created_at<?)" in step for step in plan), plan
+        assert not any("ix_jobs_created_at" in step or "SCAN" in step for step in plan), plan
+
+
+def _queries(store: Store) -> list[tuple[str, tuple[Any, ...]]]:
+    queries: list[tuple[str, tuple[Any, ...]]] = []
 
     @sa.event.listens_for(store.db_engine, "before_cursor_execute")
-    def capture(_conn: Any, _cursor: Any, _stmt: str, params: tuple[Any, ...], *_: Any) -> None:
-        queries.append(params)
+    def capture(_conn: Any, _cursor: Any, stmt: str, params: tuple[Any, ...], *_: Any) -> None:
+        queries.append((stmt, params))
 
     return queries
 
@@ -486,7 +716,7 @@ def test_job_pages_filter_phases_and_scope_aggregates(tmp_path: Path) -> None:
             with pytest.raises(ValueError, match="limit"):
                 store.list_jobs(offset=1 << 63, limit=0)
 
-            queries = _query_params(store)
+            queries = _queries(store)
             assert store.list_jobs(offset=1 << 63) == []
             assert store.list_jobs(phase=Phase.COMPLETED, offset=1 << 63) == []
             assert not queries
@@ -496,7 +726,7 @@ def test_job_pages_filter_phases_and_scope_aggregates(tmp_path: Path) -> None:
             queries.clear()
             page = store.list_jobs(limit=2, offset=1)
             assert page == jobs[1:3]
-            bounds, waits, warnings, costs = queries
+            bounds, waits, warnings, costs = (params for _, params in queries)
             assert bounds == (2, 1)
             assert set(waits) == {j.job_id.hex for j in page if not j.ended_at}
             assert set(warnings) - {"job_warning"} == set(costs) == {j.job_id.hex for j in page}
@@ -520,14 +750,6 @@ def test_stats_batches_activity_and_reuses_job_summaries(
             conn.exec_driver_sql(
                 "UPDATE jobs SET checkpoint_summary_json = '{bad' WHERE job_id = ?", (ids[0].hex,)
             )
-        queries = _query_params(store)
-        rows = {row.job_id: row for row in engine.stats()}
-        assert len(queries) <= 6
-        assert len(rows) == len(ids)
-        assert rows[ids[0]].workflow_stats is None
-        assert "workflow stats unavailable" in caplog.text
-        assert rows[ids[1]].workflow_stats == {"n": 1}
-
         # Verify large histories are processed in bounded batches and previous payloads are freed
         # before the next batch is fetched.
         import weakref
@@ -555,11 +777,18 @@ def test_stats_batches_activity_and_reuses_job_summaries(
 
         monkeypatch.setattr(engine_mod, "_STATS_BATCH_SIZE", 4)
         monkeypatch.setattr(store, "event_payloads_for_jobs", _track_batches)
-        batched_rows = {row.job_id: row for row in engine.stats()}
+        rows = {row.job_id: row for row in engine.stats()}
         assert batch_sizes == [4, 4, 2]
         assert prior_refs and all(ref() is None for ref in prior_refs)
-        assert batched_rows.keys() == rows.keys()
-        assert batched_rows[ids[1]].workflow_stats == {"n": 1}
+        assert rows[ids[0]].workflow_stats is None
+        assert "workflow stats unavailable" in caplog.text
+        assert rows[ids[1]].workflow_stats == {"n": 1}
+
+        # Ended jobs never change, so their events are replayed only once.
+        batch_sizes.clear()
+        queries = _queries(store)
+        assert {row.job_id: row for row in engine.stats()} == rows
+        assert not batch_sizes and len(queries) <= 6
 
         queries.clear()
         assert engine.stats(group="missing") == []

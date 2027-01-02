@@ -1,4 +1,4 @@
-import type { ChoiceOption, JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
+import type { ChoiceOption, GroupSummary, JobStatus, JobSummary, OpenWait, WaitBadge, RunEvent as CurrentEvent, WorkflowDescription } from "./types";
 
 // Replayed turns can predate the turn index. An absent index does not establish a new round.
 type StoredEvent<T> = T extends { turn_index: number }
@@ -12,11 +12,23 @@ export type RunEvent = StoredEvent<CurrentEvent> | UnknownEvent;
 
 export type ThemeFamily = "swiss" | "classic";
 export type ColorMode = "light" | "dark";
-export type SortBy = "updated" | "created" | "wait_age";
+export type SortBy = "updated" | "created" | "oldest" | "cost" | "wait_age";
 export type GroupTab = "active" | "history";
 export type DeviceStatus = "connecting" | "live" | "reconnecting" | "offline";
 
 export type OldestWaitMap = Map<string, { timestamp: number; badge: WaitBadge | null }>;
+
+export interface HistoryQuery {
+  group: string | null;
+  search: string | null;
+  sort: "created" | "updated" | "cost";
+  descending: boolean;
+}
+
+export interface StatsOrder {
+  sort: "created" | "cost" | "engine_time" | "human_wait" | "rating";
+  descending: boolean;
+}
 
 export interface DeviceInfo {
   id: string;
@@ -25,10 +37,11 @@ export interface DeviceInfo {
   baseUrl: string;
   status: DeviceStatus;
   loaded: boolean;
+  /** Every open job. */
   jobs: JobSummary[];
+  groups: GroupSummary[];
   openWaits: OpenWait[];
   workflowMap: Map<string, WorkflowDescription>;
-  jobsTruncated: boolean;
   drainingFor: string | null;
 }
 
@@ -59,6 +72,7 @@ export interface ViewFilterState {
   scope: string;
   groupTab: GroupTab;
   sortBy: SortBy;
+  search: string;
   deviceFilter: string | null;
 }
 

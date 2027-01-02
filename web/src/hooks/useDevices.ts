@@ -6,14 +6,16 @@ import {
   fetchDeviceHealth,
   fetchDevices,
   fetchDeviceWorkflows,
+  fetchGroups,
   fetchJobDetail,
   fetchOpenWaits,
   removeDevice as apiRemoveDevice,
   subscribeDeviceEvents,
 } from "../api";
 import { errorText, getReplyableWaits, NEEDS_ATTENTION, NON_REPLYABLE, TERMINAL, waitBadge } from "../format";
-import type { DeviceSummary, JobStatus, JobSummary } from "../types";
-import type { RunEvent, DeviceInfo, DeviceStatus, GroupTab, JobWithDevice, OldestWaitMap, SortBy } from "../view-types";
+import type { DeviceSummary, GroupSummary, JobStatus, JobSummary } from "../types";
+import type { RunEvent, DeviceInfo, DeviceStatus, HistoryQuery, JobWithDevice, OldestWaitMap, ViewFilterState } from "../view-types";
+import { compareBy } from "./usePages";
 
 export interface DeviceSyncListener {
   onEvent(deviceId: string, ev: RunEvent): void;
@@ -38,9 +40,13 @@ interface DeviceRuntime {
   workflowsLoaded: boolean;
   workflowsInFlight: boolean;
   refreshTimer: number | null;
+  retryTimer: number | null;
   reconnectTimer: number | null;
   // Work for the next debounced refresh. A failed full refresh stays pending.
   fullPending: boolean;
+  groupsPending: boolean;
+  // The newest request whose group counts are shown.
+  groupsSeq: number;
   dirtyJobIds: Set<string>;
   // Each job's latest transition, and the request number current when it arrived.
   transitions: Map<string, { event: RunEvent; requestSeq: number }>;
@@ -61,9 +67,9 @@ export function createDeviceInfo(opts: {
     status: "connecting",
     loaded: false,
     jobs: [],
+    groups: [],
     openWaits: [],
     workflowMap: new Map(),
-    jobsTruncated: false,
     drainingFor: null,
   };
 }
@@ -71,18 +77,46 @@ export function createDeviceInfo(opts: {
 function upsertJob(dev: DeviceInfo, job: JobStatus, insert: boolean): DeviceInfo {
   const { job_id, workflow, group, title } = job;
   const exists = dev.jobs.some((j) => j.job_id === job_id);
-  if (!exists && (!insert || dev.jobsTruncated)) return dev;
+  const ended = TERMINAL.has(job.phase);
+  if (!exists && (ended || !insert)) return dev;
+  const others = dev.jobs.filter((j) => j.job_id !== job_id);
   // Mirror /api/waits: unanswered waits on jobs that can still accept replies.
   const waits = job.last_error == null ? getReplyableWaits(job) : [];
   return {
     ...dev,
-    jobs: exists ? dev.jobs.map((j) => (j.job_id === job_id ? job : j)) : [job, ...dev.jobs],
+    jobs: ended ? others : [job, ...others],
     openWaits: [
       ...dev.openWaits.filter((w) => w.job_id !== job_id),
       ...waits.map((w) => ({ ...w, job_id, workflow, group, title })),
     ],
   };
 }
+
+/** Ended jobs never wait, so wait age falls back to the default history order. */
+function jobOrder(sortBy: ViewFilterState["sortBy"]) {
+  const sort = sortBy === "oldest" ? "created" : sortBy === "wait_age" ? "updated" : sortBy;
+  const descending = sortBy !== "oldest";
+  const compare = compareBy<JobSummary>(
+    (job) => (sort === "cost" ? job.cost_usd : sort === "created" ? job.created_at : job.updated_at),
+    descending,
+  );
+  return { sort, descending, compare };
+}
+
+export function historyList({ scope, groupTab, sortBy, search }: ViewFilterState) {
+  const isGroup = scope.startsWith("group:");
+  const ended = scope === "history" || (isGroup && groupTab === "history");
+  const { compare, ...order } = jobOrder(sortBy);
+  const group = isGroup ? scope.slice(6) : null;
+  const query: HistoryQuery = { group, search: search.trim() || null, ...order };
+  return { ended, query, compare };
+}
+
+/** Devices that can answer now. An offline device also shows as connecting during each retry. */
+export const isOnline = (d: DeviceInfo) => d.loaded && (d.status === "live" || d.status === "reconnecting");
+
+export const countEnded = (devices: DeviceInfo[]) =>
+  devices.flatMap((d) => d.groups).reduce((total, g) => total + g.ended_jobs, 0);
 
 export function getActiveDevices(devices: DeviceInfo[], deviceFilter: string | null): DeviceInfo[] {
   return deviceFilter ? devices.filter((d) => d.id === deviceFilter) : devices;
@@ -122,34 +156,40 @@ export function buildOldestWaitMap(
   return map;
 }
 
-export function filterAndSortJobs(
+export function isInView(job: JobSummary, { scope, groupTab }: ViewFilterState): boolean {
+  const ended = TERMINAL.has(job.phase);
+  if (scope === "attention") return NEEDS_ATTENTION.has(job.phase);
+  if (scope === "active") return !ended;
+  if (scope === "history") return ended;
+  return job.group === scope.slice(6) && ended === (groupTab === "history");
+}
+
+/** Match like the server's `search`: every word is in a shown field or starts the job ID. */
+export function matchesSearch(
+  job: Pick<JobSummary, "job_id" | "title" | "group" | "workflow">,
+  search: string,
+): boolean {
+  if (!search) return true;
+  const fields = [job.title ?? "", job.group, job.workflow].map((text) => text.toLowerCase());
+  const id = job.job_id.replaceAll("-", "");
+  return search.toLowerCase().split(/\s+/).every((word) => {
+    const idPrefix = word.replaceAll("-", "");
+    return fields.some((text) => text.includes(word)) || (idPrefix !== "" && id.startsWith(idPrefix));
+  });
+}
+
+/** The jobs in a view of open jobs. */
+export function listOpenJobs(
   pool: JobWithDevice[],
   waitMap: OldestWaitMap,
-  scope: string,
-  groupTab: GroupTab,
-  sortBy: SortBy,
+  view: ViewFilterState,
 ): JobWithDevice[] {
-  const list = pool.filter((j) => {
-    if (scope === "attention") return NEEDS_ATTENTION.has(j.phase);
-    if (scope === "active") return !TERMINAL.has(j.phase);
-    if (scope === "history") return TERMINAL.has(j.phase);
-    if (scope.startsWith("group:")) {
-      return (
-        j.group === scope.slice(6) &&
-        (groupTab === "history" ? TERMINAL.has(j.phase) : !TERMINAL.has(j.phase))
-      );
-    }
-    return true;
-  });
-  return list.sort((a, b) => {
-    if (sortBy === "created") return Date.parse(b.created_at) - Date.parse(a.created_at);
-    if (sortBy === "wait_age") {
-      const wa = waitMap.get(`${a._device.id}:${a.job_id}`)?.timestamp ?? Infinity;
-      const wb = waitMap.get(`${b._device.id}:${b.job_id}`)?.timestamp ?? Infinity;
-      if (wa !== wb) return wa - wb;
-    }
-    return Date.parse(b.updated_at) - Date.parse(a.updated_at);
-  });
+  const waitingSince = (job: JobWithDevice) => waitMap.get(`${job._device.id}:${job.job_id}`)?.timestamp ?? null;
+  const byWait = compareBy(waitingSince, false);
+  const { compare } = jobOrder(view.sortBy);
+  return pool
+    .filter((job) => isInView(job, view) && matchesSearch(job, view.search))
+    .sort((a, b) => (view.sortBy === "wait_age" && byWait(a, b)) || compare(a, b));
 }
 
 export function computeLivePill(
@@ -175,6 +215,11 @@ interface Notify {
 
 // Older events are replays after a reconnect or sleep, not live transitions.
 export const FRESH_ALERT_MS = 60_000;
+
+// A replay after a long sleep can touch thousands of jobs. Past this many, one full refresh is cheaper.
+const MAX_JOB_REFRESHES = 20;
+const RETRY_MS = 5000;
+const GROUP_EVENTS = new Set<string>(["job_created", "job_completed", "job_abandoned"]);
 
 // The job lock can still be held just after the job starts waiting or fails.
 const needsAttention = (job: JobSummary, hasWait: boolean) =>
@@ -213,8 +258,11 @@ function createDeviceController(
         workflowsLoaded: false,
         workflowsInFlight: false,
         refreshTimer: null,
+        retryTimer: null,
         reconnectTimer: null,
         fullPending: false,
+        groupsPending: false,
+        groupsSeq: 0,
         dirtyJobIds: new Set(),
         transitions: new Map(),
         eventsReloadPending: false,
@@ -232,6 +280,7 @@ function createDeviceController(
     rt.closeStream?.();
     rt.closeStream = null;
     if (rt.refreshTimer !== null) window.clearTimeout(rt.refreshTimer);
+    if (rt.retryTimer !== null) window.clearTimeout(rt.retryTimer);
     if (rt.reconnectTimer !== null) window.clearTimeout(rt.reconnectTimer);
     runtimes.delete(deviceId);
   };
@@ -273,6 +322,14 @@ function createDeviceController(
     if (!disposed) applyJob(deviceId, job, { seq, insert });
   };
 
+  /** Show group counts unless a later request has already answered. */
+  const applyGroups = (deviceId: string, groups: GroupSummary[], seq: number) => {
+    const rt = runtimes.get(deviceId);
+    if (disposed || !rt || seq < rt.groupsSeq) return;
+    rt.groupsSeq = seq;
+    updateDevice(deviceId, (d) => ({ ...d, groups }));
+  };
+
   const ensureWorkflows = async (dev: DeviceInfo) => {
     const rt = getRuntime(dev.id);
     if (rt.workflowsLoaded || rt.workflowsInFlight) return;
@@ -309,9 +366,10 @@ function createDeviceController(
     if (!dev) return;
     const rt = getRuntime(deviceId);
     const seq = ++nextSeq;
-    const [{ jobs, truncated }, openWaits] = await Promise.all([
-      fetchAllJobs(dev.baseUrl),
+    const [jobs, openWaits, groups] = await Promise.all([
+      fetchAllJobs(dev.baseUrl, { ended: false }),
       fetchOpenWaits(dev.baseUrl),
+      fetchGroups(dev.baseUrl),
       refreshHealth(dev),
       ensureWorkflows(dev),
     ]);
@@ -325,21 +383,23 @@ function createDeviceController(
         ...d.jobs.filter((j) => newer(j.job_id)),
         ...jobs.filter((j) => !newer(j.job_id)),
       ],
-      jobsTruncated: truncated,
       openWaits: [
         ...openWaits.filter((w) => !newer(w.job_id)),
         ...d.openWaits.filter((w) => newer(w.job_id)),
       ],
       loaded: true,
+      // A failed refresh marks a peer offline, although its event stream can still be open.
+      status: d.status === "offline" && rt.closeStream ? "live" : d.status,
     }));
+    applyGroups(deviceId, groups, seq);
     // A new or reset stream can skip the event that resolved a job. This snapshot settles only
-    // transitions that arrived before it was requested, and jobs a truncated list still includes.
+    // transitions that arrived before it was requested. A job it omits has ended.
     const waiting = new Set(openWaits.map((w) => w.job_id));
     const byId = new Map(jobs.map((j) => [j.job_id, j]));
     notify.current?.dismiss(deviceId, (jobId) => {
       if ((rt.transitions.get(jobId)?.requestSeq ?? 0) >= seq) return false;
       const job = byId.get(jobId);
-      return job ? !needsAttention(job, waiting.has(jobId)) : !truncated;
+      return !job || !needsAttention(job, waiting.has(jobId));
     });
   };
 
@@ -361,6 +421,7 @@ function createDeviceController(
   const syncDevice = async (deviceId: string, reloadEvents: boolean, label = "Refresh") => {
     const rt = getRuntime(deviceId);
     rt.fullPending = false;
+    rt.groupsPending = false;
     rt.dirtyJobIds.clear();
     let error: string | undefined;
     try {
@@ -369,11 +430,21 @@ function createDeviceController(
       rt.fullPending = true;
       if (reloadEvents) rt.eventsReloadPending = true;
       error = `${label} failed: ${errorText(err)}`;
-      updateDevice(deviceId, (d) =>
-        d.loaded ? d : { ...d, loaded: true, status: d.isLocal ? d.status : "offline" },
-      );
+      updateDevice(deviceId, (d) => ({ ...d, loaded: true, status: d.isLocal ? d.status : "offline" }));
+      retryLater(deviceId, rt);
     }
     if (!disposed) await listener.current?.onRefreshed(deviceId, { full: true, reloadEvents, error });
+  };
+
+  const retryPending = (deviceId: string, rt: DeviceRuntime) => {
+    if (rt.fullPending || rt.groupsPending || rt.dirtyJobIds.size > 0) scheduleRefresh(deviceId, {});
+  };
+
+  /** Retry failed work even if no event arrives, since a quiet device can have a job waiting. */
+  const retryLater = (deviceId: string, rt: DeviceRuntime) => {
+    if (runtimes.get(deviceId) !== rt) return;
+    if (rt.retryTimer !== null) window.clearTimeout(rt.retryTimer);
+    rt.retryTimer = window.setTimeout(() => retryPending(deviceId, rt), RETRY_MS);
   };
 
   const scheduleRefresh = (
@@ -392,17 +463,25 @@ function createDeviceController(
       if (disposed || !dev) return;
       const reload = rt.eventsReloadPending;
       rt.eventsReloadPending = false;
-      if (rt.fullPending) {
+      if (rt.fullPending || rt.dirtyJobIds.size > MAX_JOB_REFRESHES) {
         await syncDevice(deviceId, reload);
         return;
       }
       const jobIds = [...rt.dirtyJobIds];
       rt.dirtyJobIds.clear();
       if (!rt.workflowsLoaded) void ensureWorkflows(dev);
-      const results = await Promise.allSettled(
-        jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
-      );
+      const refreshGroups = async () => {
+        if (!rt.groupsPending) return;
+        rt.groupsPending = false;
+        const seq = ++nextSeq;
+        applyGroups(deviceId, await fetchGroups(dev.baseUrl), seq);
+      };
+      const [groupsResult, ...results] = await Promise.allSettled([
+        refreshGroups(),
+        ...jobIds.map((id) => refreshJob(deviceId, id, { insert: true })),
+      ]);
       if (disposed) return;
+      if (groupsResult.status === "rejected") rt.groupsPending = true;
       const failedJobs = new Map<string, { message: string; notFound: boolean }>();
       for (let i = 0; i < jobIds.length; i++) {
         const res = results[i];
@@ -413,9 +492,13 @@ function createDeviceController(
         else rt.dirtyJobIds.add(id);
         failedJobs.set(id, { message: `Refresh failed: ${errorText(res.reason)}`, notFound });
       }
+      if (rt.groupsPending || rt.dirtyJobIds.size > 0) retryLater(deviceId, rt);
       await listener.current?.onRefreshed(deviceId, {
         full: false,
         reloadEvents: reload,
+        error: groupsResult.status === "rejected"
+          ? `Refresh failed: ${errorText(groupsResult.reason)}`
+          : undefined,
         failedJobs: failedJobs.size > 0 ? failedJobs : undefined,
       });
     }, delayMs);
@@ -440,8 +523,10 @@ function createDeviceController(
       onOpen: () => {
         if (!isCurrent()) return;
         setStatus("live");
-        // A resumed stream can continue from its last event ID without sending "ready".
+        // A resumed stream can continue from its last event ID without sending "ready", so check
+        // health and retry any refresh that failed.
         if (rt.hasOpenedStream && dev.isLocal) void refreshHealth(dev);
+        retryPending(deviceId, rt);
         rt.hasOpenedStream = true;
       },
       onError: (closed) => {
@@ -462,7 +547,7 @@ function createDeviceController(
             rt.reconnectTimer = window.setTimeout(() => {
               rt.reconnectTimer = null;
               connect(deviceId);
-            }, 5000);
+            }, RETRY_MS);
           }
         }
       },
@@ -498,10 +583,8 @@ function createDeviceController(
             notify.current?.dismiss(deviceId, (id) => id === job_id);
           }
         }
-        const current = devices.find((d) => d.id === deviceId);
-        const known = current?.jobs.some((j) => j.job_id === ev.job_id) ?? false;
-        if (!known && current?.jobsTruncated) scheduleRefresh(deviceId, {});
-        else scheduleRefresh(deviceId, { jobId: ev.job_id });
+        if (GROUP_EVENTS.has(type)) rt.groupsPending = true;
+        scheduleRefresh(deviceId, { jobId: job_id });
       },
       onParseError: () => {
         if (isCurrent()) scheduleRefresh(deviceId, { reloadEvents: true });

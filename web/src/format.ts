@@ -59,6 +59,8 @@ export const SSE_TYPES = [
 export const SORT_LABELS: Record<SortBy, string> = {
   updated: "Recently updated",
   created: "Newest first",
+  oldest: "Oldest first",
+  cost: "Highest cost",
   wait_age: "Longest waiting",
 };
 

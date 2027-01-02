@@ -1,5 +1,6 @@
 import { act } from "@testing-library/react";
 import { vi } from "vitest";
+import { TERMINAL } from "../format";
 import type { DeviceSummary, JobStatus } from "../types";
 
 export function jsonResponse(body: unknown, status = 200) {
@@ -46,11 +47,17 @@ function installMockEventSource(opts: DashboardOptions) {
 
 interface DashboardOptions {
   devices?: Pick<DeviceSummary, "device_id" | "name" | "url">[];
-  jobs?: Pick<JobStatus, "job_id" | "pending_waits">[];
+  /** Served newest first, as listed. */
+  jobs?: Pick<JobStatus, "job_id" | "title" | "pending_waits" | "phase" | "group" | "parent_job_id" | "created_at" | "updated_at">[];
+  peerJobs?: JobStatus[];
   offlineOrigin?: string;
   omitReconnectReady?: boolean;
   respond?: (url: string, method: string) => Response | Promise<Response> | undefined;
 }
+
+const JOB_PARAMS = new Set([
+  "group", "search", "ended", "related_to", "sort", "descending", "as_of", "offset", "limit",
+]);
 
 export function mockDashboard(options: DashboardOptions = {}) {
   const streams = installMockEventSource(options);
@@ -82,14 +89,41 @@ export function mockDashboard(options: DashboardOptions = {}) {
     if (url === "/api/devices/discover") return jsonResponse({ peers: [] });
     if (url.endsWith("/api/workflows")) return jsonResponse({ workflows: [] });
 
-    // Peers have empty lists unless the test supplies their responses.
-    const jobs = url.startsWith("/") ? options.jobs ?? [] : [];
-    if (url.includes("/api/jobs?")) return jsonResponse({ jobs });
+    const jobs = (url.startsWith("/") ? options.jobs : options.peerJobs) ?? [];
+    if (parsed.pathname === "/api/jobs") {
+      const query = Object.fromEntries(parsed.searchParams);
+      const unknown = Object.keys(query).filter((name) => !JOB_PARAMS.has(name));
+      if (unknown.length > 0) return jsonResponse({ message: `Unknown parameters: ${unknown.join()}` }, 422);
+      // The newest change stands in for the server's clock.
+      const asOf = query.as_of ?? jobs.map((j) => j.updated_at).sort().at(-1) ?? "2026-01-01T00:00:00Z";
+      const hasEnded = (j: (typeof jobs)[number]) => TERMINAL.has(j.phase) && j.updated_at <= asOf;
+      const parentId = jobs.find((j) => j.job_id === query.related_to)?.parent_job_id;
+      const matching = jobs.filter((j) =>
+        j.created_at <= asOf &&
+        (!query.ended || hasEnded(j) === (query.ended === "true")) &&
+        (!query.group || j.group === query.group) &&
+        (!query.search || Boolean(j.title?.includes(query.search))) &&
+        (!query.related_to || j.parent_job_id === query.related_to || j.job_id === parentId));
+      if (query.descending === "false") matching.reverse();
+      const offset = Number(query.offset ?? 0);
+      return jsonResponse({
+        jobs: matching.slice(offset, offset + Number(query.limit)),
+        total: matching.length,
+        as_of: asOf,
+      });
+    }
+    if (parsed.pathname === "/api/groups") {
+      const names = [...new Set(jobs.map((j) => j.group))];
+      const ended = jobs.filter((j) => TERMINAL.has(j.phase));
+      return jsonResponse({
+        groups: names.map((name) => ({ name, ended_jobs: ended.filter((j) => j.group === name).length })),
+      });
+    }
     if (url.endsWith("/api/waits")) {
       return jsonResponse({ waits: jobs.flatMap(j => j.pending_waits.map(w => ({ ...w, job_id: j.job_id }))) });
     }
     if (/^\/api\/jobs\/[^/]+\/events$/.test(parsed.pathname)) return jsonResponse({ events: [] });
-    const job = jobs.find(j => url === `/api/jobs/${j.job_id}`);
+    const job = jobs.find(j => parsed.pathname === `/api/jobs/${j.job_id}`);
     return job ? jsonResponse(job) : jsonResponse({ message: "Not found" }, 404);
   });
   return { ...streams, fetched, hold };

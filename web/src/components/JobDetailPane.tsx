@@ -13,7 +13,7 @@ import {
   RESUMABLE,
   shortId,
 } from "../format";
-import type { JobStatus, JobWarningEvent, Phase } from "../types";
+import type { JobStatus, JobSummary, JobWarningEvent, Phase } from "../types";
 import { type RunEvent, type DeviceInfo, type NotFoundState, readPreference, savePreference } from "../view-types";
 import { DagSvg } from "./DagSvg";
 import { CopyIcon, PhasePill, PrLink, WarnIcon } from "./Shared";
@@ -32,6 +32,7 @@ export function JobDetailPane({
   errorBanner,
   device,
   job,
+  related,
   events,
   eventsTruncated,
   nodeFilter,
@@ -55,6 +56,8 @@ export function JobDetailPane({
   errorBanner: string | null;
   device: DeviceInfo | null;
   job: JobStatus | null;
+  /** The parent and children of `job`. */
+  related: JobSummary[];
   events: RunEvent[];
   eventsTruncated: boolean;
   nodeFilter: string | null;
@@ -188,8 +191,8 @@ export function JobDetailPane({
   const checkoutName = formatCheckoutName(checkoutPath);
   const showCheckout = Boolean(checkoutName && checkoutName !== job.group);
   const parentId = job.parent_job_id;
-  const parent = device.jobs.find((j) => j.job_id === parentId);
-  const childJobs = device.jobs
+  const parent = related.find((j) => j.job_id === parentId);
+  const childJobs = related
     .filter((j) => j.parent_job_id === job.job_id)
     .sort(
       (a, b) =>

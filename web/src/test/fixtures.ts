@@ -38,8 +38,8 @@ export const makeLocalDevice = (): DeviceInfo => ({
   status: "live",
   loaded: true,
   jobs: [],
+  groups: [],
   openWaits: [],
   workflowMap: new Map(),
-  jobsTruncated: false,
   drainingFor: null,
 });
