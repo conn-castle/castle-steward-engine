@@ -337,8 +337,9 @@ def test_readiness_change_restarts_gate_before_escalation(
     assert any(isinstance(r, waits.Artifact) and r.name == "merge-context-a2.md" for r in ew.links)
 
 
+@pytest.mark.parametrize("budget", [1, 2])
 def test_pr_feedback_direct_ship_and_bounded_fix_decision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
 ) -> None:
     repo = _init_worktree(tmp_path)
     initial_baseline = _git(repo, "rev-parse", "HEAD")
@@ -349,7 +350,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
     def push(ctx: FakeTurnContext) -> None:
         gh.update(
             headRefOid=_git(repo, "rev-parse", "HEAD"),
-            checks=_CI_OK if len(heads) >= 2 else _CI_FAIL,
+            checks=_CI_OK if budget == 2 and len(heads) >= 2 else _CI_FAIL,
         )
         assert not ctx.call_tool("check_done", {}).is_error
 
@@ -360,7 +361,7 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         ("merge", "gate-4"),
     )
     al = fake_al(gh=gh, commit_file="f.txt", heads=heads, pr=push, gate_docs=docs, gates=gates)
-    cfg = {"allow_unattended_merge": True, "max_auto_resolutions": 2}
+    cfg = {"allow_unattended_merge": True, "max_auto_resolutions": budget}
     with coding_job(tmp_path, "code-and-ship", base_input(repo, config=cfg), al) as (eng, jid):
         st = eng.run(jid)
         w1 = expect_wait(st, "ask_pr_decision")
@@ -368,6 +369,13 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
         reply_choice(eng, jid, w1, "fix", "add boundary guard")
         st3 = eng.run(jid)
         data = cast(dict[str, Any], st3.state)
+        assert data["retries"]["auto_resolutions"] == budget
+        if budget == 1:
+            card = expect_wait(st3, "ask_pr_decision", escalation=True).wait
+            assert sum(c.expects_tool == "submit_pr_resolution" for c in al.calls) == 2
+            assert card.meta[:2] == ("3 PR reviews", "2 repair rounds")
+            assert "failed after 2 repair rounds." in (card.context or "")
+            return
         assert len(docs) == 4
         assert st3.phase == "completed" and len(data["revisions"]) == 4
         assert data["revisions"][0]["base_sha"] == initial_baseline
@@ -376,7 +384,6 @@ def test_pr_feedback_direct_ship_and_bounded_fix_decision(
             and len(data["pr"]["attempts"]) == 4
         )
         assert [d["action"] for d in data["pr_decisions"]] == ["fix"]
-        assert data["retries"]["auto_resolutions"] == 1
         assert (
             sorted({r["revision"] for r in data["code_reviews"]}) == [0]
             and len(data["code_reviews"]) == 2
@@ -927,6 +934,7 @@ def test_pr_decision_rechecks_and_certifies_snapshot(
         reply_choice(eng, jid, w2, "wait")
         w3 = expect_wait(eng.run(jid), "ask_pr_decision", escalation=False)
         assert isinstance(w3.wait, waits.QuestionsWait)
+        assert "3 PR reviews" in w3.wait.meta
         assert w3.wait.badge == waits.WaitBadge(label="Ready to Merge", tone="ready")
         assert w3.wait.questions[0].options[0].label == "Approve & merge PR"
         assert w3.wait.questions[0].options[1].note is waits.NotePolicy.REQUIRED
