@@ -335,7 +335,7 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
             _option(action.PROCEED, "Proceed with unresolved findings"),
             _option(
                 action.PROCEED_WITH_INSTRUCTIONS,
-                "Apply final instructions and proceed",
+                "Apply instructions and proceed (no re-review)",
                 waits.NotePolicy.REQUIRED,
             ),
             _option(action.ABORT, "Abort workflow"),
