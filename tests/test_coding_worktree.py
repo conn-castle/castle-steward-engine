@@ -185,14 +185,21 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         monkeypatch,
         gh_pr_state(41, headRefName="feat/engine-owned-worktrees", baseRefName=target),
     )
-    base = coding_handler(gh=gh, branch_name="feat/engine-owned-worktrees")
+    base = coding_handler(gh=gh, branch_name="feat/engine-owned-worktrees", difficulty="high")
     seen_workdirs: list[tuple[str, Path]] = []
     real_run_git = worktree.run_git
 
     def interrupted_add(
         checkout: Path, *args: str, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        if args[:2] == ("worktree", "add"):
+        if args[:2] == ("worktree", "remove"):
+            fd = os.open(repo, os.O_RDONLY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        if args[:2] == ("worktree", "add") and "-b" in args:
             if crash_after_add:
                 real_run_git(checkout, *args, check=check)
             raise RuntimeError("interrupted worktree creation")
@@ -201,6 +208,9 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     def handler(ctx: FakeTurnContext) -> Any:
         key = ctx.active_turn.expects_tool or ctx.active_turn.expects_check or ""
         seen_workdirs.append((key, ctx.workdir))
+        if key in ("submit_assessment", "submit_task_check"):
+            assert _git(ctx.workdir, "rev-parse", "HEAD") == origin_head
+            assert not _git(ctx.workdir, "branch", "--show-current")
         if key == "submit_assessment" and "base_branch" in options:
             assert (
                 target in ctx.prompt
@@ -210,7 +220,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
             assert f"--base {target}" in ctx.prompt
         if key == "commit":
             assert (
-                al.synced_workdirs == [expected_wt]
+                al.synced_workdirs == [seen_workdirs[0][1], expected_wt]
                 and ctx.active_turn.context["safe_worktree"] is True
             )
             assert (ctx.workdir / "upstream.txt").read_text() == "from-origin\n"
@@ -238,7 +248,7 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         ):
             patch.setattr(al, "discovery", fake_options(AGENTS_WITH_SKILLS, codex_trust=trust))
             eng.run(jid)
-        assert str(expected_wt) in str(exc.value) and len(seen_workdirs) == 1
+        assert str(expected_wt) in str(exc.value) and len(seen_workdirs) == 2
         paused = eng.run(jid)
         inspections.assert_called_with(expected_wt)
         assert paused.phase == "waiting" and paused.target_path == str(expected_wt)
@@ -254,8 +264,9 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
         post_diff = eng.resolve_job_diff(jid)
         assert isinstance(post_diff, waits.CommitDiff) and post_diff.repo == repo.resolve()
 
-    assert seen_workdirs[0] == ("submit_assessment", repo.resolve())
-    assert all(wd == expected_wt for _, wd in seen_workdirs[1:])
+    preflight = seen_workdirs[0][1]
+    assert seen_workdirs[:2] == [("submit_assessment", preflight), ("submit_task_check", preflight)]
+    assert all(wd == expected_wt for _, wd in seen_workdirs[2:])
     assert _git(repo, "rev-parse", "HEAD") == local_main_sha
     assert {name: (repo / name).read_text(encoding="utf-8") for name in wip} == wip
 
@@ -300,7 +311,7 @@ def test_worktree_retry_checks_registration(
     assert create_wt() == fallback and claims == [claimed, fallback]
 
 
-@pytest.mark.parametrize("change", ["branch", "clone", "unclaimed"])
+@pytest.mark.parametrize("change", ["branch", "clone", "unclaimed", "missing-gitfile"])
 def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -> None:
     repo, origin = _init_repo_with_origin(tmp_path)
     target, jid = Mock(), uuid4()
@@ -312,6 +323,8 @@ def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -
     target.claimed.return_value = None if change == "unclaimed" else path
     if change == "branch":
         _git(path, "switch", "-c", "feat/other")
+    elif change == "missing-gitfile":
+        (path / ".git").unlink()
     elif change == "clone":
         path.rename(tmp_path / "moved")
         _git(repo, "clone", str(origin), str(path))
@@ -320,7 +333,7 @@ def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -
     with pytest.raises(GitError, match="not this job's detached worktree"):
         refresh()
     with pytest.raises(GitError, match="not this job's detached worktree"):
-        worktree.remove_detached_worktree(repo, path, target)
+        worktree.remove_detached_worktree(repo, path, target, Mock())
     assert (path / "README.md").read_text(encoding="utf-8") == "unsaved"
 
 
@@ -465,7 +478,7 @@ def test_parallel_setup_coordinates_inspect_with_sync(
     with coding_engine(tmp_path, al) as eng, ThreadPoolExecutor(max_workers=8) as pool:
         jobs = [eng.start("code-and-ship", raw).job_id for _ in range(8)]
         assert {r.phase for r in pool.map(eng.run, jobs)} == {"waiting"}
-        assert len(al.synced_workdirs) == len(jobs)
+        assert len(al.synced_workdirs) == 2 * len(jobs)
 
         failing = Mock(side_effect=AgentLayerError("bad config"))
         jid = eng.start("code", raw).job_id

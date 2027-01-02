@@ -111,7 +111,9 @@ def _outcomes(state: CleanupState, results: Sequence[ChildResult]) -> tuple[Clea
 
 def _step_finish(state: CleanupState, job: JobInfo) -> CleanupStateUpdate:
     assert state.worktree is not None
-    worktree.remove_detached_worktree(state.input.checkout, state.worktree, job.target)
+    worktree.remove_detached_worktree(
+        state.input.checkout, state.worktree, job.target, job.check_stop
+    )
     return {}
 
 

@@ -247,7 +247,9 @@ def _route_setup(state: CodeStateBase) -> str:
     return "manual" if state.is_manual_setup() else "auto"
 
 
-def _add_task_check[S: CodeStateBase](g: Graph[S], *, after: str, confirm_task_check: bool) -> None:
+def _add_task_check[S: CodeStateBase](
+    g: Graph[S], *, after: str, safe_worktree: bool, confirm_task_check: bool
+) -> None:
     g.agent(
         "check_task",
         role=ORCHESTRATOR,
@@ -256,7 +258,7 @@ def _add_task_check[S: CodeStateBase](g: Graph[S], *, after: str, confirm_task_c
             session="orchestrator:coordinate",
             prompt=prompts.task_check_prompt(),
             agent=s.require_setup().orchestrator,
-            workdir=s.input.checkout,
+            workdir=s.workdir,
             allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
         then=lambda _s, r: {"task_check": r},
@@ -272,10 +274,14 @@ def _add_task_check[S: CodeStateBase](g: Graph[S], *, after: str, confirm_task_c
         return "proceed" if state.task_check and state.task_check.proceed else "blocked"
 
     blocked = "confirm_task_check" if confirm_task_check else END
-    g.branch("check_task", route, {"proceed": after, "blocked": blocked})
     if confirm_task_check:
         g.wait(blocked, ask=coding_waits.ask_task_check, then=coding_waits.on_task_check)
         g.branch(blocked, route, {"proceed": after, "blocked": END})
+    if safe_worktree:
+        g.step("remove_preflight", setup.step_remove_preflight)
+        g.edge("remove_preflight", blocked)
+        blocked = "remove_preflight"
+    g.branch("check_task", route, {"proceed": after, "blocked": blocked})
 
 
 def add_code_stage[S: CodeStateBase](
@@ -301,7 +307,7 @@ def add_code_stage[S: CodeStateBase](
             prompt=prompts.coordinate_prompt(s),
             context={"base_branch": s.base_branch},
             agent=s.require_setup().orchestrator,
-            workdir=s.input.checkout,
+            workdir=s.workdir,
             allowed_skills=s.require_config().allowed_skills.orchestrator,
         ),
         then=lambda _s, r: {"coordination": r},
@@ -364,8 +370,12 @@ def add_code_stage[S: CodeStateBase](
     g.entry("resolve_setup")
     after_coordinate = "prepare_worktree" if safe_worktree else "assign_agents"
     if safe_worktree:
+        g.step("prepare_preflight", setup.step_prepare_preflight)
+        g.edge("prepare_preflight", "coordinate")
         g.branch(
-            "resolve_setup", _route_setup, {"auto": "coordinate", "manual": "prepare_worktree"}
+            "resolve_setup",
+            _route_setup,
+            {"auto": "prepare_preflight", "manual": "prepare_worktree"},
         )
         g.branch(
             "prepare_worktree", _route_setup, {"auto": "assign_agents", "manual": "record_baseline"}
@@ -373,7 +383,12 @@ def add_code_stage[S: CodeStateBase](
     else:
         g.edge("resolve_setup", "coordinate")
     if enable_task_check:
-        _add_task_check(g, after=after_coordinate, confirm_task_check=confirm_task_check)
+        _add_task_check(
+            g,
+            after=after_coordinate,
+            safe_worktree=safe_worktree,
+            confirm_task_check=confirm_task_check,
+        )
     else:
         g.edge("coordinate", after_coordinate)
     g.edge("assign_agents", "record_baseline")

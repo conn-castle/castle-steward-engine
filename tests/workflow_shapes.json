@@ -37,9 +37,11 @@
       "pr_retrospective",
       "prepare_post_merge_triage",
       "prepare_pr_retrospective",
+      "prepare_preflight",
       "prepare_worktree",
       "record_baseline",
       "refresh_pr_comments",
+      "remove_preflight",
       "resolve_pr_feedback",
       "resolve_setup",
       "review_code",
@@ -50,7 +52,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "ec42ba027c75f081"
+    "state_schema_sha256": "1b5e2a33dd515feb"
   },
   "code": {
     "input_schema_sha256": "76822d61b66caf4e",
@@ -67,15 +69,17 @@
       "human_code_review",
       "human_review_gate",
       "implement",
+      "prepare_preflight",
       "prepare_worktree",
       "record_baseline",
+      "remove_preflight",
       "resolve_setup",
       "review_code",
       "simplify_gate",
       "simplify_pass",
       "triage_human_follow_up"
     ],
-    "state_schema_sha256": "e1e9abd7a1c59d16"
+    "state_schema_sha256": "9da81a36805d771e"
   },
   "code-and-ship": {
     "input_schema_sha256": "76822d61b66caf4e",
@@ -105,9 +109,11 @@
       "pr_retrospective",
       "prepare_post_merge_triage",
       "prepare_pr_retrospective",
+      "prepare_preflight",
       "prepare_worktree",
       "record_baseline",
       "refresh_pr_comments",
+      "remove_preflight",
       "resolve_pr_feedback",
       "resolve_setup",
       "review_code",
@@ -118,7 +124,7 @@
       "triage_human_follow_up",
       "verify_merge"
     ],
-    "state_schema_sha256": "ec42ba027c75f081"
+    "state_schema_sha256": "1b5e2a33dd515feb"
   },
   "ship": {
     "input_schema_sha256": "ab5de92d80c1057a",

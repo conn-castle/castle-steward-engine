@@ -310,10 +310,36 @@ def step_resolve_ship_setup(state: ShipState, job: StartInfo) -> ShipStateUpdate
     return update
 
 
+def step_prepare_preflight(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate:
+    checkout = state.input.checkout
+    if not worktree.should_create_worktree(checkout, state.base_branch):
+        return {}
+    path, _ = worktree.refresh_detached_worktree(
+        checkout, state.base_branch, job_id=job.job_id, target=job.target, check_stop=job.check_stop
+    )
+    job.agent_layer.sync(path)
+    cfg = state.require_config()
+    checked_available_agents(path, job.agent_layer, cfg, uses_codex=_uses_codex(state, cfg))
+    return {"preflight_worktree": path}
+
+
+def step_remove_preflight(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate:
+    assert isinstance(state, CodeState)
+    if state.preflight_worktree is not None:
+        worktree.remove_detached_worktree(
+            state.input.checkout, state.preflight_worktree, job.target, job.check_stop
+        )
+        if job.target.claimed() == state.preflight_worktree:
+            job.target.release(state.input.checkout)
+    return {"preflight_worktree": None}
+
+
 def step_prepare_worktree(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate:
     assert isinstance(state, CodeState)
     assert state.coordination is not None
     checkout = git_ops.verify_checkout_root(state.input.checkout)
+    # Remove the detached checkout before either path replaces the job's target claim.
+    update = step_remove_preflight(state, job)
     created = worktree.should_create_worktree(checkout, state.base_branch)
     if created:
         cfg = state.require_config()
@@ -336,7 +362,7 @@ def step_prepare_worktree(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate
         if state.is_manual_setup():
             _require_matching_branch(checkout, state.coordination.branch_name)
         job.target.claim(checkout)
-    return {"worktree": checkout, "worktree_created": created}
+    return {**update, "worktree": checkout, "worktree_created": created}
 
 
 def step_assign_agents(state: CodeState, job: JobInfo) -> WorkflowStateUpdate:

@@ -138,6 +138,10 @@ class TargetClaim(Protocol):
 
     def claimed(self) -> Path | None: ...
 
+    def release(self, display_path: Path) -> None:
+        """Release the checkout lock and restore the displayed target."""
+        ...
+
 
 @dataclass(frozen=True)
 class StartInfo:

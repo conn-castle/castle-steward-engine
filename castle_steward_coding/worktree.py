@@ -486,12 +486,18 @@ def refresh_detached_worktree(
     return path, head_sha(path)
 
 
-def remove_detached_worktree(checkout: Path, path: Path, target: TargetClaim) -> None:
+def remove_detached_worktree(
+    checkout: Path, path: Path, target: TargetClaim, check_stop: Callable[[], None]
+) -> None:
     """Remove a worktree from `refresh_detached_worktree`, if it still exists."""
-    if os.path.lexists(path):
-        repo_root = primary_repo_root(checkout)
-        _require_own_detached_worktree(path, repo_root, target)
-        run_git(repo_root, "worktree", "remove", "--force", str(path))
+    repo_root = primary_repo_root(checkout)
+
+    def remove() -> None:
+        if os.path.lexists(path):
+            _require_own_detached_worktree(path, repo_root, target)
+            run_git(repo_root, "worktree", "remove", "--force", str(path))
+
+    _prepare_worktree(repo_root, remove, check_stop)
 
 
 def _deletable_merged_branch(repo: Path, pr: int) -> str | None:

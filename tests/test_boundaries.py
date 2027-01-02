@@ -109,7 +109,7 @@ def test_sdk_imports_only_stdlib_pydantic_and_earlier_layers() -> None:
         (sdk.StartAgentLayerAccess, "available_agents discover inspect"),
         (sdk.ProviderAccess, "available_agents discover quota"),
         (sdk.AgentLayerAccess, "available_agents discover inspect quota sync"),
-        (sdk.TargetClaim, "claim claimed"),
+        (sdk.TargetClaim, "claim claimed release"),
         (sdk.StartInfo, "agent_layer job_id"),
         (
             sdk.JobInfo,
