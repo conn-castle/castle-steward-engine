@@ -192,6 +192,13 @@ def test_worktree_creation_from_dirty_main_and_merge_cleanup(
     def interrupted_add(
         checkout: Path, *args: str, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "remove"):
+            fd = os.open(repo, os.O_RDONLY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
         if args[:2] == ("worktree", "add") and "-b" in args:
             if crash_after_add:
                 real_run_git(checkout, *args, check=check)
@@ -304,7 +311,7 @@ def test_worktree_retry_checks_registration(
     assert create_wt() == fallback and claims == [claimed, fallback]
 
 
-@pytest.mark.parametrize("change", ["branch", "clone", "unclaimed"])
+@pytest.mark.parametrize("change", ["branch", "clone", "unclaimed", "missing-gitfile"])
 def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -> None:
     repo, origin = _init_repo_with_origin(tmp_path)
     target, jid = Mock(), uuid4()
@@ -316,6 +323,8 @@ def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -
     target.claimed.return_value = None if change == "unclaimed" else path
     if change == "branch":
         _git(path, "switch", "-c", "feat/other")
+    elif change == "missing-gitfile":
+        (path / ".git").unlink()
     elif change == "clone":
         path.rename(tmp_path / "moved")
         _git(repo, "clone", str(origin), str(path))
@@ -324,7 +333,7 @@ def test_detached_worktree_keeps_unowned_checkout(tmp_path: Path, change: str) -
     with pytest.raises(GitError, match="not this job's detached worktree"):
         refresh()
     with pytest.raises(GitError, match="not this job's detached worktree"):
-        worktree.remove_detached_worktree(repo, path, target)
+        worktree.remove_detached_worktree(repo, path, target, Mock())
     assert (path / "README.md").read_text(encoding="utf-8") == "unsaved"
 
 

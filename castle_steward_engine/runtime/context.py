@@ -108,6 +108,9 @@ class _StoreTargetClaim:
     def claim(self, path: Path) -> None:
         self._context.store.claim_target_path(self._context.job_id, path)
 
+    def release(self, display_path: Path) -> None:
+        self._context.store.claim_target_path(self._context.job_id, display_path, exclusive=False)
+
     def claimed(self) -> Path | None:
         return self._context.store.claimed_target_path(self._context.job_id)
 

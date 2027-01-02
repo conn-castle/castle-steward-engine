@@ -318,6 +318,8 @@ def step_prepare_preflight(state: CodeStateBase, job: JobInfo) -> CodeStateUpdat
         checkout, state.base_branch, job_id=job.job_id, target=job.target, check_stop=job.check_stop
     )
     job.agent_layer.sync(path)
+    cfg = state.require_config()
+    checked_available_agents(path, job.agent_layer, cfg, uses_codex=_uses_codex(state, cfg))
     return {"preflight_worktree": path}
 
 
@@ -325,8 +327,10 @@ def step_remove_preflight(state: CodeStateBase, job: JobInfo) -> CodeStateUpdate
     assert isinstance(state, CodeState)
     if state.preflight_worktree is not None:
         worktree.remove_detached_worktree(
-            state.input.checkout, state.preflight_worktree, job.target
+            state.input.checkout, state.preflight_worktree, job.target, job.check_stop
         )
+        if job.target.claimed() == state.preflight_worktree:
+            job.target.release(state.input.checkout)
     return {"preflight_worktree": None}
 
 

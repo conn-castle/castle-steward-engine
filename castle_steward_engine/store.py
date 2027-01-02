@@ -812,8 +812,8 @@ class Store:
             job.updated_at = event.ts.isoformat()
             session.commit()
 
-    def claim_target_path(self, job_id: UUID, path: Path) -> None:
-        """Atomically update `target_path` and exclusively claim `lock_path` for `job_id`."""
+    def claim_target_path(self, job_id: UUID, path: Path, *, exclusive: bool = True) -> None:
+        """Update the displayed target and atomically acquire or release its checkout lock."""
         resolved = str(path.resolve())
         with self._write_session() as session:
             job = session.get(JobRecord, job_id)
@@ -822,7 +822,7 @@ class Store:
             if job.ended_at is not None:
                 raise JobStateError(f"Job {job_id} has already ended")
             job.target_path = resolved
-            job.lock_path = resolved
+            job.lock_path = resolved if exclusive else None
             job.updated_at = utc_now()
             self._flush_job(
                 session, job, conflict=f"Checkout {resolved} is already locked by another job"

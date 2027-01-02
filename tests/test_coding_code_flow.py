@@ -681,6 +681,8 @@ def test_cleanup_checks_agent_layer_at_start_and_in_its_worktree(tmp_path: Path)
         start_error(eng, "cleanup", raw, "or choose a different orchestrator")
         al.discovery = fake_options(AGENTS_WITH_SKILLS)
         run_error(eng, "cleanup", raw, ValueError, "cleanup-.* lint: missing")
+        run_error(eng, "code", base_input(repo, config=config), ValueError, "lint: missing")
+        assert not al.calls
 
 
 @pytest.mark.parametrize("ship", [False, True])
@@ -1278,7 +1280,8 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         paused = eng.run(jid)
         w = expect_wait(paused, "confirm_task_check", escalation=True)
         [preflight] = al.synced_workdirs
-        assert preflight.is_dir() and paused.diff is None
+        assert not preflight.exists() and paused.diff is None
+        assert paused.target_path == str(repo) and eng.store.get_job(jid).lock_path is None
         assert cast(dict[str, Any], paused.state).get("worktree") is None
         assert isinstance(w.wait, waits.QuestionsWait)
         assert w.wait.badge == waits.WaitBadge(label="Task Check", tone="warning")
@@ -1342,7 +1345,7 @@ def test_cleanup_task_stops(
         done = eng.run(jid)
     if case == "check":
         [preflight] = al.synced_workdirs
-        assert not preflight.exists()
+        assert not preflight.exists() and done.target_path == str(repo)
     assert done.phase == "completed" and (gh is None or gh.read()["state"] == "OPEN")
     stats = CodingWorkflowStats.model_validate(done.workflow_stats)
     assert stats.stop_reason and reason in stats.stop_reason

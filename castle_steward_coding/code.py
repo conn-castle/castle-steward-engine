@@ -248,7 +248,7 @@ def _route_setup(state: CodeStateBase) -> str:
 
 
 def _add_task_check[S: CodeStateBase](
-    g: Graph[S], *, after: str, stopped: str, confirm_task_check: bool
+    g: Graph[S], *, after: str, safe_worktree: bool, confirm_task_check: bool
 ) -> None:
     g.agent(
         "check_task",
@@ -273,11 +273,15 @@ def _add_task_check[S: CodeStateBase](
     def route(state: S) -> str:
         return "proceed" if state.task_check and state.task_check.proceed else "blocked"
 
-    blocked = "confirm_task_check" if confirm_task_check else stopped
-    g.branch("check_task", route, {"proceed": after, "blocked": blocked})
+    blocked = "confirm_task_check" if confirm_task_check else END
     if confirm_task_check:
         g.wait(blocked, ask=coding_waits.ask_task_check, then=coding_waits.on_task_check)
-        g.branch(blocked, route, {"proceed": after, "blocked": stopped})
+        g.branch(blocked, route, {"proceed": after, "blocked": END})
+    if safe_worktree:
+        g.step("remove_preflight", setup.step_remove_preflight)
+        g.edge("remove_preflight", blocked)
+        blocked = "remove_preflight"
+    g.branch("check_task", route, {"proceed": after, "blocked": blocked})
 
 
 def add_code_stage[S: CodeStateBase](
@@ -379,13 +383,11 @@ def add_code_stage[S: CodeStateBase](
     else:
         g.edge("resolve_setup", "coordinate")
     if enable_task_check:
-        stopped = END
-        if safe_worktree:
-            stopped = "remove_preflight"
-            g.step(stopped, setup.step_remove_preflight)
-            g.edge(stopped, END)
         _add_task_check(
-            g, after=after_coordinate, stopped=stopped, confirm_task_check=confirm_task_check
+            g,
+            after=after_coordinate,
+            safe_worktree=safe_worktree,
+            confirm_task_check=confirm_task_check,
         )
     else:
         g.edge("coordinate", after_coordinate)
