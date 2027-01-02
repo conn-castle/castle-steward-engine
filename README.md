@@ -6,6 +6,7 @@ are launched through the Agent Layer CLI (`al dispatch`).
 - `castle_steward_engine`: the generic workflow SDK, job engine, CLI, and HTTP daemon.
 - `castle_steward_coding`: the coding workflows, registered as plugins through Python entry points.
 - `web/`: the dashboard served by the daemon.
+- `skills/stew-engine/`: Agent Skill for delegating and managing Engine jobs (`al skills add https://github.com/conn-castle/castle-steward-engine.git skills/stew-engine --user-config --yes`).
 
 This README is only an overview, plus what the code does not make obvious. For everything else, see
 the code and `stew-engine --help`.
