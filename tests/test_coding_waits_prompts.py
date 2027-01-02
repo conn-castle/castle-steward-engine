@@ -708,7 +708,16 @@ def test_failed_admin_merge_offers_retry_only_while_its_commit_is_blocked(
         status="readiness_changed", pr_number=42, head_sha=old, reasons=("Old failure",)
     )
     failed = PullRequest.ship(None, number=42, head_sha=old).update_current(merge=failure)
-    readiness = make_readiness(42, head, ready=ready, reasons=() if ready else ("Blocked",))
+    blockers = () if ready else ("Review approval required",)
+    readiness = make_readiness(
+        42,
+        head,
+        ready=ready,
+        reasons=blockers,
+        blockers=blockers,
+        merge_state="CLEAN" if ready else "BLOCKED",
+        can_admin_merge=not ready,
+    )
     pr = PullRequest.ship(failed, number=42, head_sha=head).update_current(
         readiness=readiness, verdict=MergeGateDecision(decision="merge", reason="Gate view")
     )
@@ -717,7 +726,10 @@ def test_failed_admin_merge_offers_retry_only_while_its_commit_is_blocked(
     )
     inputs = ShipInput(checkout=tmp_path, difficulty="low", pr_number=42)
     state = ShipState(input=inputs, pr=pr, pr_decisions=[decision])
-    context = coding_waits.ask_pr_decision(state, coding_waits.GitSummary()).context or ""
+    card = coding_waits.ask_pr_decision(state, coding_waits.GitSummary())
+    if not ready:
+        assert card.is_escalation and card.badge == waits.WaitBadge(label="Blocked", tone="blocked")
+    context = card.context or ""
     assert "Old failure" in context and ("To retry" in context) is retry
     assert ("**Merge gate assessment:** Gate view" in context) is not retry
 
@@ -774,7 +786,9 @@ def test_ask_pr_decision_plain_english_summary_and_title(
     )
     review = pr_readiness(repo, head, 42)
     approved = behind_pr.update_current(readiness=review)
-    assert not _ask(repo, approved).is_escalation
+    planned = _ask(repo, approved)
+    assert not planned.is_escalation
+    assert planned.badge == waits.WaitBadge(label="Review Required", tone="input")
     changes = MergeGateDecision(decision="request_changes", reason="Fix this.")
     mixed = [
         _ask(repo, approved, pr_comments=(make_comment(),)),
@@ -786,6 +800,7 @@ def test_ask_pr_decision_plain_english_summary_and_title(
         {"merge_state": "DIRTY"},
         {"pending": True},
         {"can_admin_merge": False},
+        {"blockers": ("PR #42 mergeStateStatus is BLOCKED",)},
         {"blockers": (*review.blockers, "Conflict")},
         {"reasons": (*review.reasons, "PR #43 mergeStateStatus is BLOCKED")},
     ):

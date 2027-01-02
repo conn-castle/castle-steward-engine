@@ -661,7 +661,14 @@ def _collect_check_and_merge_blockers(
             failed_check_found = True
 
     pending_reasons.extend(f"Waiting for check runs from {app}" for app in silent_apps)
-    if registering and merge_state == "BLOCKED" and not (failures or pending_reasons):
+    # A review requirement can appear before GitHub registers the first CI run.
+    awaiting_first_check = failures == [_REVIEW_REQUIRED] and not checks
+    if (
+        registering
+        and merge_state == "BLOCKED"
+        and not pending_reasons
+        and (not failures or awaiting_first_check)
+    ):
         pending_reasons.append("Waiting for checks to register")
     elif pending_reasons and merge_state in _PENDING_MERGE_STATES:
         # Pending or registering checks already explain UNSTABLE/BLOCKED/UNKNOWN.
