@@ -16,7 +16,7 @@ from castle_steward_coding.state import (
     WorkflowStateUpdate,
     replace_latest_revision,
 )
-from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError, waits
+from castle_steward_engine import END, Graph, JobInfo, Turn, TurnFailedError
 
 
 def _reconcile_reviewers(state: CodeStateBase, job: JobInfo) -> WorkflowStateUpdate:
@@ -96,13 +96,7 @@ def _step_dispatch_code_review(
         update.update(replace_latest_revision(state, review_branch=branch))
     if allow_reviewer_fallback:
         update.update(_reconcile_reviewers(state, job))
-    items = [
-        w
-        for w in answered_waits(job, "human_code_review")
-        if w.node != "human_code_review"
-        or (isinstance(w.reply, waits.CodeReviewReply) and (w.reply.summary or w.reply.comments))
-    ]
-    decisions = prompts.format_human_waits(items)
+    decisions = prompts.format_human_waits(answered_waits(job, "human_code_review"))
     if decisions != state.human_decisions:
         update["human_decisions"] = decisions
     return update

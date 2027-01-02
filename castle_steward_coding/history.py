@@ -27,6 +27,7 @@ class AnsweredWait(BaseModel):
     node: NonBlankStr
     wait: waits.Wait
     reply: waits.WaitReply
+    agent_authored: bool = True
 
 
 def failed_agents_since_resume(job: JobInfo, node: str) -> frozenset[str]:
@@ -44,8 +45,14 @@ def failed_agents_since_resume(job: JobInfo, node: str) -> frozenset[str]:
     return frozenset(agents)
 
 
+def _has_human_feedback(reply: waits.WaitReply) -> bool:
+    if isinstance(reply, waits.QuestionsReply):
+        return any(answer.text for answer in reply.answers)
+    return bool(reply.summary or reply.comments)
+
+
 def answered_waits(job: JobInfo, *workflow_nodes: str) -> tuple[AnsweredWait, ...]:
-    """Return agent waits and selected workflow waits, ordered by reply."""
+    """Return agent waits and workflow waits with human feedback, ordered by reply."""
     opened: dict[str, events.AgentWaitOpenedEvent | events.WaitOpenedEvent] = {}
     answered: list[AnsweredWait] = []
     for event in job.events("agent_wait_opened", "wait_opened", "reply_recorded"):
@@ -55,9 +62,17 @@ def answered_waits(job: JobInfo, *workflow_nodes: str) -> tuple[AnsweredWait, ..
             opened[event.wait_id] = event
         elif isinstance(event, events.ReplyRecordedEvent):
             request = opened.pop(event.wait_id, None)
-            if request and request.wait.type == event.reply.type:
+            if not request or request.wait.type != event.reply.type:
+                continue
+            agent_authored = isinstance(request, events.AgentWaitOpenedEvent)
+            if agent_authored or _has_human_feedback(event.reply):
                 answered.append(
-                    AnsweredWait(node=request.node, wait=request.wait, reply=event.reply)
+                    AnsweredWait(
+                        node=request.node,
+                        wait=request.wait,
+                        reply=event.reply,
+                        agent_authored=agent_authored,
+                    )
                 )
     return tuple(answered)
 

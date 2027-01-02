@@ -406,52 +406,50 @@ Do not modify repository files or Git state; leave `HEAD` at `{{ head_sha }}` an
 """
 
 # Placeholders:
+#   wait_type    = "questions" | "html_review"
 #   task         = "Fix mobile overflow in the review dashboard"
 #   request_json = '{"questions": [...]}'
-GATEKEEPER_QUESTIONS = """
+#   target       = "/abs/path/to/preview.html"  # present when wait_type == "html_review"
+#   prior_waits  = "- [implement] Pick a layout?\n  Answer: Compact"  # optional, None when unset
+GATEKEEPER = """
+{% if wait_type == 'questions' %}
 You are the human-input gatekeeper. First, review the request below on its own with fresh eyes as if you are the human receiving it with no other context. Decide whether the human can understand and answer it immediately without reading the codebase, wading through a wall of text, or asking clarifying follow-ups. Then, after making your initial determination, check the task and relevant files to make sure the question actually makes sense.
+{% elif wait_type == 'html_review' %}
+You are the visual-review gatekeeper. Review the HTML review request below with fresh eyes as if you are the human about to inspect it. Decide whether the prompt, HTML file, and any referenced local assets are clear, complete, and ready for human review without reading the codebase or wading through a wall of text.
+{% endif %}
 
-- Concise and scannable: includes only the minimum context needed to decide; reject bloated context dumps or irrelevant implementation detail.
+- Concise and scannable: includes only the minimum context needed to {{ 'decide' if wait_type == 'questions' else 'evaluate the change' }}; reject bloated context dumps or irrelevant implementation detail.
 - Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
+{% if wait_type == 'questions' %}
 - Self-contained and actionable: gives enough background and concrete impact for a sound decision and clearly states what answer or decision is needed.
 - Structured options: when picking between alternatives, uses structured `options` with concise `pros` and `cons` per option and a `recommendation` with rationale (free-text questions are exempt), and avoids bundling unrelated major decisions together.
 - Valid choices: every option must be a genuinely viable choice; reject questions that have only one real answer or pad options with strawmen.
 - Worth asking: check relevant files to make sure the question is actually needed, accurate to the codebase, and framed around the right problem. If the task and available evidence already support a clear choice, send it back for the agent to decide independently.
-
-Do not edit, create, or delete any files in the repository.
-
-Task:
-{{ task }}
-
-Request (JSON):
-{{ request_json }}
-
-Call `submit_wait_review` (`approved=true` with no findings, or `approved=false` with specific, actionable findings), then confirm with `check_done` before ending your turn.
-"""
-
-# Placeholders:
-#   task         = "Fix mobile overflow in the review dashboard"
-#   target       = "/abs/path/to/preview.html"
-#   request_json = '{"question": "...", "page": {...}}'
-GATEKEEPER_HTML_REVIEW = """
-You are the visual-review gatekeeper. Review the HTML review request below with fresh eyes as if you are the human about to inspect it. Decide whether the prompt, HTML file, and any referenced local assets are clear, complete, and ready for human review without reading the codebase or wading through a wall of text.
-
-- Concise and scannable: includes only the minimum context needed to evaluate the change; reject bloated context dumps or irrelevant implementation detail.
-- Plain language: understandable without unexplained internal identifiers, jargon, or assumed prior context.
+{% elif wait_type == 'html_review' %}
 - Self-contained and actionable: clearly states what changed and what the human should evaluate without assumed conversation history.
 - Target integrity: if the target is a local HTML file, read it and inspect any local images or screenshots it references (confirm they exist within the HTML file's directory tree, use valid relative paths, and actually match the described change).
 - Reviewability: For UI changes, confirm the human can comment on individual UI elements. Inspect the referenced screenshots/images and HTML structure to confirm they give the human what they need to judge the change (such as before/after and desktop/mobile views for responsive UI changes), with legible content and no broken images, cropping/clipping, or obvious visual defects.
+{% endif %}
 
 Do not edit, create, or delete any files in the repository.
 
 Task:
 {{ task }}
+{% if wait_type == 'html_review' %}
 
 HTML target:
 {{ target }}
+{% endif %}
 
 Request (JSON):
 {{ request_json }}
+{% if prior_waits %}
+
+Earlier human waits (oldest first; later replies supersede earlier conflicting ones):
+{{ prior_waits }}
+
+The human will not see these alongside the new request, so the request must still stand on its own and restate any prior decision it relies on.
+{% endif %}
 
 Call `submit_wait_review` (`approved=true` with no findings, or `approved=false` with specific, actionable findings), then confirm with `check_done` before ending your turn.
 """
