@@ -230,7 +230,7 @@ def _run_wait_gatekeeper(
         return None
 
     def _ask() -> Turn:
-        raw = gatekeeper.ask(state, wait, caller_session.agent, services.agent_layer())
+        raw = gatekeeper.ask(state, wait, caller_session.agent, services.job_info())
         return replace(
             raw,
             session=f"gatekeeper:{caller_turn_key}",

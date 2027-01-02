@@ -34,7 +34,6 @@ from castle_steward_engine import (
     AgentSpec,
     Graph,
     JobInfo,
-    ProviderAccess,
     Turn,
     Wait,
     WaitGatekeeper,
@@ -220,21 +219,21 @@ def _address_human_review_turn(state: CodeState) -> Turn:
     )
 
 
-def gatekeeper_turn(
-    state: WorkflowState, wait: Wait, caller: AgentSpec, providers: ProviderAccess
-) -> Turn:
+def gatekeeper_turn(state: WorkflowState, wait: Wait, caller: AgentSpec, job: JobInfo) -> Turn:
     """Build a fresh-context gatekeeper turn for an agent-authored wait."""
     workdir = state.workdir
-    available = providers.available_agents(workdir)
+    available = job.agent_layer.available_agents(workdir)
     _, spec = routing.select_gatekeeper(
         caller=caller,
         policy=state.require_config().routing,
         available=available,
-        quota=providers.quota(workdir),
+        quota=job.agent_layer.quota(workdir),
     )
+    nodes = (review.STUCK_REVIEW_NODE, "human_code_review", "ask_pr_decision", "ask_ci_wait")
+    prior_waits = prompts.format_human_waits(answered_waits(job, *nodes))
     return Turn(
         session="gatekeeper",
-        prompt=prompts.gatekeeper_prompt(state, wait),
+        prompt=prompts.gatekeeper_prompt(state, wait, prior_waits),
         agent=spec,
         workdir=workdir,
         allowed_skills=(),

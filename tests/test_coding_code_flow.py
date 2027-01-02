@@ -1177,7 +1177,17 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
             tool, payload = request
             assert not ctx.call_tool(tool, payload).is_error
 
-    al = fake_al(gh=gh, commit=ask, submit_wait_review={"approved": True})
+    pr_questions = iter([{"questions": [{"prompt": "Apply to old jobs?"}]}])
+
+    def resolve(ctx: FakeTurnContext) -> dict[str, Any] | None:
+        if (question := next(pr_questions, None)) is not None:
+            assert not ctx.call_tool("request_human_input", question).is_error
+            return None
+        return {"responses": []}
+
+    al = fake_al(
+        gh=gh, commit=ask, submit_wait_review={"approved": True}, submit_pr_resolution=resolve
+    )
     job_input = base_input(repo, config=None if cleanup else {"simplify_min_lines": 0})
     with coding_job(tmp_path, workflow, job_input, al) as (eng, jid):
         replies: list[dict[str, Any]] = [
@@ -1197,14 +1207,18 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
             eng.reply(jid, w.wait_id, {"approved": True}, version=w.wait.version)
             pending = eng.run(jid)
             assert CodingWorkflowStats.model_validate(pending.workflow_stats).stop_reason is None
-            reply_choice(eng, jid, expect_wait(pending, "ask_pr_decision"), "stop")
+            reply_choice(eng, jid, expect_wait(pending, "ask_pr_decision"), "fix", text="Use 5m.")
+            follow_up = expect_wait(eng.run(jid), "resolve_pr_feedback", waits.QuestionsWait)
+            eng.reply(jid, follow_up.wait_id, {"answers": [{"text": "New jobs only."}]})
+            reply_choice(eng, jid, expect_wait(eng.run(jid), "ask_pr_decision"), "stop")
         done = eng.run(jid)
         assert done.phase == "completed"
         if cleanup:
             reason = CodingWorkflowStats.model_validate(done.workflow_stats).stop_reason
             assert reason and "PR #15 (https://example.test/pr/15) left open" in reason
-    first, second = (c.prompt for c in reviews)
+    first, second, *later = (c.prompt for c in al.calls if c.expects_tool == "submit_wait_review")
     assert "opportunistic cleanup" not in first
+    assert "Earlier human waits" not in first
     assert (
         "If the task and available evidence already support a clear choice, "
         "send it back for the agent to decide independently."
@@ -1216,6 +1230,12 @@ def test_coding_wait_gatekeeper_reviews_questions_and_html_waits(
         f'"{f}"' not in first for f in ("links", "stats", "meta", "details", "is_escalation")
     )
     assert all(s in second for s in (str(preview), "Check mobile layout", '"page"', '"path"'))
+    assert second.index("Request (JSON):") < second.index("Earlier human waits")
+    assert all(s in second for s in ("Pick a layout?", "Answer: Compact"))
+    if cleanup:
+        (third,) = later
+        assert all(s in third for s in ("[ask_pr_decision]", "Note: Use 5m.", "Drop subtitle."))
+        assert "[human_code_review]" not in third
     waits_tokens = ("Answer: Compact", str(preview), "Drop subtitle.", '"approved": true')
     rev_prompts = [c.prompt for c in al.calls if c.expects_tool == "submit_code_review"]
     assert rev_prompts and all(all(t in p for t in waits_tokens) for p in rev_prompts)

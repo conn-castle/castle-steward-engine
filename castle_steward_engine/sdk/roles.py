@@ -10,7 +10,7 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_validator
 
-from castle_steward_engine.sdk.job import ProviderAccess
+from castle_steward_engine.sdk.job import JobInfo
 from castle_steward_engine.sdk.providers import AgentSpec, SandboxMode, validate_allowed_skills
 from castle_steward_engine.sdk.waits import (
     CodeReviewWait,
@@ -167,7 +167,7 @@ WAIT_GATEKEEPER_ROLE = Role(
 class WaitGatekeeper:
     """Fresh-context gatekeeper reviewing agent-authored waits before human display."""
 
-    ask: Callable[[Any, Wait, AgentSpec, ProviderAccess], Turn]
+    ask: Callable[[Any, Wait, AgentSpec, JobInfo], Turn]
     max_revisions: int = 2
 
     def __post_init__(self) -> None:

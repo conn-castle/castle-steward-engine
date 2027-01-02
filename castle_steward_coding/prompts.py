@@ -104,6 +104,11 @@ def format_human_waits(items: Sequence[AnsweredWait]) -> str | None:
                     blocks.append(f"- {label}\n" + indent(answer.text, "  "))
                 continue
             for q, a in zip(item.wait.questions, item.reply.answers, strict=True):
+                if not item.agent_authored:
+                    if a.text:
+                        text = indent(waits.format_answer(q, a), "  ")
+                        blocks.append(f"- [{item.node}]\n{text}")
+                    continue
                 ctx = "\n\n".join(filter(None, (item.wait.context, q.context)))
                 lines = [f"- [{item.node}] {q.prompt}"]
                 if ctx:
@@ -379,20 +384,18 @@ def post_merge_triage_prompt(state: ShipStateBase, triggers: Sequence[str]) -> s
     )
 
 
-def gatekeeper_prompt(state: WorkflowState, wait: Wait) -> str:
-    request_json = wait.model_dump_json(indent=2, exclude_none=True, exclude_defaults=True)
+def gatekeeper_prompt(state: WorkflowState, wait: Wait, prior_waits: str | None) -> str:
     if isinstance(wait, waits.QuestionsWait):
-        return _render(
-            tpl.GATEKEEPER_QUESTIONS,
-            task=task_summary(state),
-            request_json=request_json,
-        )
-    if isinstance(wait, waits.HtmlReviewWait):
+        target: str | None = None
+    elif isinstance(wait, waits.HtmlReviewWait):
         target = str(wait.page.path) if isinstance(wait.page, waits.File) else str(wait.page.url)
-        return _render(
-            tpl.GATEKEEPER_HTML_REVIEW,
-            task=task_summary(state),
-            target=target,
-            request_json=request_json,
-        )
-    raise TypeError(f"Unsupported wait type for gatekeeper: {type(wait).__name__}")
+    else:
+        raise TypeError(f"Unsupported wait type for gatekeeper: {type(wait).__name__}")
+    return _render(
+        tpl.GATEKEEPER,
+        wait_type=wait.type,
+        task=task_summary(state),
+        target=target,
+        request_json=wait.model_dump_json(indent=2, exclude_none=True, exclude_defaults=True),
+        prior_waits=prior_waits,
+    )
