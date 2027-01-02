@@ -253,6 +253,7 @@ def test_review_retry_instructions_expire_before_shipping(
             assert isinstance(w.wait, waits.QuestionsWait)
             assert not w.wait.questions[0].allow_other and not w.wait.links
             assert "1-round limit" in w.wait.questions[0].prompt
+            assert "(up to 1 more round)" in w.wait.questions[0].options[0].label
             assert w.wait.version and w.wait.version not in seen_versions
             assert w.wait.meta[0].endswith(f"..{heads[-1][:12]}")
             seen_versions.add(w.wait.version)
@@ -308,10 +309,7 @@ def test_review_limit_choices(
         pending = expect_wait(eng.run(jid), "escalate_code_review_stuck", escalation=True)
         assert isinstance(pending.wait, waits.QuestionsWait)
         q0 = pending.wait.questions[0]
-        assert (
-            not q0.allow_other
-            and q0.options[1].label == "Proceed as is without further local review"
-        )
+        assert not q0.allow_other and q0.options[1].label == "Proceed without further local review"
         assert q0.options[1].note is waits.NotePolicy.NONE
         assert q0.options[3].note is waits.NotePolicy.NONE
         n_before = len(al.calls)
@@ -592,6 +590,7 @@ def test_requested_changes_require_human_review_after_round_limit(tmp_path: Path
         ws = expect_wait(eng.run(jid), "escalate_code_review_stuck", escalation=True)
         assert isinstance(ws.wait, waits.QuestionsWait)
         assert "2-round limit" in ws.wait.questions[0].prompt
+        assert "(up to 2 more rounds)" in ws.wait.questions[0].options[0].label
         assert any(s.label == "2/2 rounds" for s in ws.wait.stats)
         reply_choice(eng, jid, ws, "proceed")
         w2 = expect_wait(eng.run(jid), "human_code_review", waits.CodeReviewWait)

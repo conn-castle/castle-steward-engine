@@ -326,7 +326,7 @@ def ask_code_review_stuck(state: CodeStateBase) -> waits.QuestionsWait:
                 f"(up to {md.plural(max_rounds, 'more round')})",
                 waits.NotePolicy.OPTIONAL,
             ),
-            _option(action.PROCEED, "Proceed as is without further local review"),
+            _option(action.PROCEED, "Proceed without further local review"),
             _option(
                 action.PROCEED_WITH_INSTRUCTIONS,
                 "Apply my instructions and proceed without further local review",
