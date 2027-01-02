@@ -1260,6 +1260,7 @@ def test_task_check_continues_assessment(tmp_path: Path, diff: str, expect_check
     al = fake_al(difficulty=diff)
     with coding_job(tmp_path, "code", base_input(repo), al) as (eng, jid):
         assert eng.run(jid).phase == "completed"
+        assert not al.synced_workdirs
         checks = [c for c in al.calls if c.expects_tool == "submit_task_check"]
         assert bool(checks) is expect_check
         if expect_check:
@@ -1276,6 +1277,8 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
     with coding_job(tmp_path, "code", base_input(repo), al) as (eng, jid):
         paused = eng.run(jid)
         w = expect_wait(paused, "confirm_task_check", escalation=True)
+        [preflight] = al.synced_workdirs
+        assert preflight.is_dir() and paused.diff is None
         assert cast(dict[str, Any], paused.state).get("worktree") is None
         assert isinstance(w.wait, waits.QuestionsWait)
         assert w.wait.badge == waits.WaitBadge(label="Task Check", tone="warning")
@@ -1285,6 +1288,7 @@ def test_task_check_override(tmp_path: Path, choice: str, expect_impl: bool) -> 
         reply_choice(eng, jid, w, choice)
         done = eng.run(jid)
         assert done.phase == "completed"
+        assert not preflight.exists()
         assert (cast(dict[str, Any], done.state).get("worktree") is not None) is expect_impl
         stats = CodingWorkflowStats.model_validate(done.workflow_stats)
         assert stats.stop_reason == (None if expect_impl else f"stopped by task check: {summary}")
@@ -1322,7 +1326,7 @@ def test_cleanup_pending_ci_preserves_approval(
 def test_cleanup_task_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
 ) -> None:
-    repo = _init_worktree(tmp_path)
+    repo = _init_repo_with_origin(tmp_path)[0] if case == "check" else _init_worktree(tmp_path)
     gh = None
     if case == "check":
         al = fake_al(
@@ -1336,6 +1340,9 @@ def test_cleanup_task_stops(
     raw = base_input(repo, config={"max_code_review_rounds": 1, "readiness_timeout_seconds": 0})
     with coding_job(tmp_path, "cleanup-task", raw, al) as (eng, jid):
         done = eng.run(jid)
+    if case == "check":
+        [preflight] = al.synced_workdirs
+        assert not preflight.exists()
     assert done.phase == "completed" and (gh is None or gh.read()["state"] == "OPEN")
     stats = CodingWorkflowStats.model_validate(done.workflow_stats)
     assert stats.stop_reason and reason in stats.stop_reason

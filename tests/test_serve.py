@@ -54,7 +54,7 @@ from castle_steward_engine.serve import build_allowed_hosts, create_app, validat
 from castle_steward_engine.status import CheckpointSummary, DesiredState
 from castle_steward_engine.testing import SimulatedCrash
 from tests.coding_fakes import fake_al
-from tests.conftest import DemoInput, DemoState, add_job, init_repo, write_app_key
+from tests.conftest import DemoInput, DemoState, add_job, init_repo, init_worktree, write_app_key
 
 
 class _DemoInput(BaseModel):
@@ -735,7 +735,7 @@ def _script(path: Path, body: str) -> Path:
 @pytest.mark.usefixtures("isolate_git_env")
 def test_live_sse_wake_real_spawned_runner_and_sigterm_survival(tmp_path: Path) -> None:
     state_dir = tmp_path / "st"
-    repo = init_repo(tmp_path)
+    repo = init_worktree(tmp_path)
     port = _free_port()
     api = f"http://127.0.0.1:{port}/api"
 

@@ -86,6 +86,7 @@ class CodeBaseStateUpdate(WorkflowStateUpdate, total=False):
 class CodeStateUpdate(CodeBaseStateUpdate, total=False):
     """Typed partial patch for multi-agent `code` workflow state."""
 
+    preflight_worktree: Path | None
     worktree: Path
     worktree_created: bool
     human_code_reviews: tuple[HumanCodeReview, ...]
@@ -415,6 +416,7 @@ class CodeState(CodeStateBase):
     """Durable checkpoint state for `code`."""
 
     input: CodeInput
+    preflight_worktree: Path | None = None
     worktree: Path | None = None  # Linked worktree the job works in (set by prepare_worktree)
     worktree_created: bool = False  # True iff prepare_worktree created `worktree`; else reused
     assignment: Assignment | None = None
@@ -422,7 +424,7 @@ class CodeState(CodeStateBase):
 
     @property
     def workdir(self) -> Path:
-        return self.worktree or self.input.checkout
+        return self.worktree or self.preflight_worktree or self.input.checkout
 
     def needs_human_code_review(self) -> bool:
         if not self.require_config().require_human_code_review:
