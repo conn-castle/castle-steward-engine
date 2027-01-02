@@ -508,8 +508,10 @@ function createDeviceController(
       onOpen: () => {
         if (!isCurrent()) return;
         setStatus("live");
-        // A resumed stream can continue from its last event ID without sending "ready".
+        // A resumed stream can continue from its last event ID without sending "ready", so check
+        // health and retry any refresh that failed.
         if (rt.hasOpenedStream && dev.isLocal) void refreshHealth(dev);
+        if (rt.fullPending || rt.groupsPending || rt.dirtyJobIds.size > 0) scheduleRefresh(deviceId, {});
         rt.hasOpenedStream = true;
       },
       onError: (closed) => {

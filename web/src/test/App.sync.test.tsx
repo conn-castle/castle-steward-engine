@@ -143,6 +143,39 @@ describe("App live updates", () => {
     expect(screen.queryByRole("region", { name: "Reply to open wait" })).toBeNull();
   });
 
+  it("retries a peer's failed refreshes when its stream resumes without a ready event", async () => {
+    const peer = { device_id: "rem", name: "Peer", url: "https://peer.example.ts.net" };
+    let job = makeJob("22222222-2222-4222-8222-222222222223", "Peer wait", {
+      phase: "waiting",
+      pending_waits: [{ wait_id: "w1", node: "ask", opened_at: "2026-01-01T00:00:05Z", wait: textWait("Proceed?") }],
+    });
+    let down = true;
+    const { instances } = mockDashboard({
+      devices: [peer],
+      get peerJobs() { return [job]; },
+      respond(url) {
+        if (down && url.startsWith(`${peer.url}/api/jobs`)) return jsonResponse({ message: "busy" }, 500);
+      },
+    });
+    const resume = () => act(() => {
+      down = false;
+      instances[1].onerror?.();
+      instances[1].onopen?.();
+    });
+    render(<App />);
+    await settle();
+    expect(screen.queryByText("Proceed?")).toBeNull();
+    resume();
+    await screen.findByText("Proceed?");
+
+    down = true;
+    job = { ...job, title: "Renamed" };
+    instances[1].emit("job_warning", JSON.stringify({ seq: 1, job_id: job.job_id, ts: job.updated_at, type: "job_warning" }));
+    await settle();
+    resume();
+    await screen.findByRole("heading", { name: "Renamed" });
+  });
+
   it("drops ended jobs and keeps the newest group counts when responses cross", async () => {
     const jobs = [1, 2].map((n) => makeJob(`66666666-6666-4666-8666-66666666666${n}`, `Job ${n}`));
     const { instances, fetched, hold } = mockDashboard({ jobs });
