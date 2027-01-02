@@ -36,7 +36,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased, defer, load_only
+from sqlalchemy.orm import aliased, defer
 from sqlalchemy.sql.expression import SQLColumnExpression
 from sqlmodel import Field, Session, col, create_engine, or_, select, update
 from sqlmodel.sql.expression import SelectOfScalar
@@ -1036,28 +1036,6 @@ class Store:
         stmt = select(func.count()).select_from(JobRecord).where(*self._job_conditions(**filters))
         with self._read_session() as session:
             return session.exec(stmt).one()
-
-    def job_phases(self, job_ids: Sequence[UUID]) -> dict[UUID, Phase]:
-        """Probe phases without loading checkpoints, inputs or aggregate statistics."""
-        stmt = select(JobRecord).options(
-            load_only(
-                cast(Any, JobRecord.job_id),
-                cast(Any, JobRecord.ended_at),
-                cast(Any, JobRecord.desired_state),
-                cast(Any, JobRecord.last_error),
-                raiseload=True,
-            )
-        )
-        phases = {}
-        with self._read_session() as session:
-            for batch in batched(job_ids, _SQLITE_IN_BATCH, strict=False):
-                query = stmt.where(col(JobRecord.job_id).in_(batch))
-                for row, phase in self._job_page(session, query, None, None, 0):
-                    phases[row.job_id] = phase
-        for job_id in job_ids:
-            if job_id not in phases:
-                raise JobNotFoundError(f"Unknown job: {job_id}")
-        return phases
 
     def list_job_snapshots(
         self,

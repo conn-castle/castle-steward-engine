@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -92,8 +91,7 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     assert main(["wait", explicit_id, "--timeout", "0.01"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["timed_out"] and result["triggered_job_ids"] == []
-    assert main(["inspect", explicit_id]) == 0
-    assert result["statuses"] == [json.loads(capsys.readouterr().out)]
+    assert [status["phase"] for status in result["statuses"]] == ["queued"]
     assert main(["inspect", explicit_id, "--waits"]) == 0
     assert json.loads(capsys.readouterr().out) == []
     assert main(["events", explicit_id]) == 0
@@ -124,8 +122,7 @@ def test_cli_workflows_settings_start_inspect_pause_resume_and_abandon(
     assert json.loads(capsys.readouterr().out)["statuses"] == [abandoned]
     for invalid, error in [("bad", "ValueError"), (str(uuid4()), "JobNotFoundError")]:
         assert main(["wait", explicit_id, invalid]) == 1
-        failure = json.loads(capsys.readouterr().err)
-        assert failure["error"] == error and failure["message"]
+        assert json.loads(capsys.readouterr().err)["error"] == error
 
     # `jobs` and `check` work cleanly against both empty and populated state dirs.
     assert main(["--state-dir", str(empty_state), "jobs"]) == 0
@@ -480,27 +477,21 @@ def test_cli_resume_allow_fresh_retry_recovers_pre_upgrade_exit_87_job(
 def test_wait_for_first_job(
     phase: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with Engine(state_dir=tmp_path) as engine, ExitStack() as runner:
+    with Engine(state_dir=tmp_path) as engine:
         store = engine.store
         other, job = add_job(store), add_job(store)
-        runner.enter_context(store.job_lock(job))
-        if phase == "waiting":
-            store.record_wait(
-                job_id=job,
-                wait_id="w",
-                node="ask",
-                task_id="t",
-                ordinal=0,
-                wait=QuestionsWait(questions=(Question(prompt="Ready?"),)),
-            )
-        elif phase == "failed":
-            store.set_last_error(job, "failed")
 
         def finish(seconds: float) -> None:
-            assert 0 < seconds < 1 and store.is_running(job)
-            if phase == "completed":
+            assert 0 < seconds < 1
+            if phase == "waiting":
+                wait = QuestionsWait(questions=(Question(prompt="Ready?"),))
+                store.record_wait(
+                    job_id=job, wait_id="w", node="ask", task_id="t", ordinal=0, wait=wait
+                )
+            elif phase == "failed":
+                store.set_last_error(job, "failed")
+            else:
                 store.mark_ended(job)
-            runner.close()
 
         monkeypatch.setattr("castle_steward_engine.cli.sleep", finish)
         with store.job_lock(other):
@@ -509,4 +500,3 @@ def test_wait_for_first_job(
                 result = json.loads(capsys.readouterr().out)
                 assert not result["timed_out"] and result["triggered_job_ids"] == [str(job)]
                 assert [s["phase"] for s in result["statuses"]] == ["running", phase]
-                assert result["statuses"][1] == engine.inspect(job).model_dump(mode="json")

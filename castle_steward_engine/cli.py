@@ -120,7 +120,7 @@ def _add_job_commands(subparsers: Any) -> None:
     wait_parser = subparsers.add_parser("wait", help="Wait for any job to need attention or stop")
     wait_parser.add_argument("job_id", nargs="+", help="Job UUID")
     wait_parser.add_argument(
-        "--timeout", metavar="SECONDS", help="Positive seconds (default: unlimited)"
+        "--timeout", type=float, metavar="SECONDS", help="Positive seconds (default: unlimited)"
     )
 
     events_parser = subparsers.add_parser("events", help="Read append-only run events for a job")
@@ -332,19 +332,16 @@ _ACTIVE_PHASES = {Phase.QUEUED, Phase.RUNNING, Phase.PAUSING, Phase.ABANDONING}
 
 
 def _wait(engine: Engine, job_ids: Sequence[UUID], timeout: float | None) -> WaitResult:
-    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
-        raise ValueError("--timeout must be a finite positive number of seconds")
-    deadline = monotonic() + timeout if timeout is not None else math.inf
+    if timeout is not None and not timeout > 0:
+        raise ValueError("--timeout must be a positive number of seconds")
+    deadline = math.inf if timeout is None else monotonic() + timeout
     while True:
-        phases = engine.job_phases(job_ids)
-        if monotonic() >= deadline or not _ACTIVE_PHASES.issuperset(phases.values()):
-            # A job may have resumed since the probe. Only report matches still in the snapshots.
-            statuses = tuple(engine.inspect(job_id) for job_id in job_ids)
-            triggered = tuple(s.job_id for s in statuses if s.phase not in _ACTIVE_PHASES)
-            if triggered or monotonic() >= deadline:
-                return WaitResult(
-                    timed_out=not triggered, triggered_job_ids=triggered, statuses=statuses
-                )
+        statuses = tuple(engine.inspect(job_id) for job_id in job_ids)
+        triggered = tuple(s.job_id for s in statuses if s.phase not in _ACTIVE_PHASES)
+        if triggered or monotonic() >= deadline:
+            return WaitResult(
+                timed_out=not triggered, triggered_job_ids=triggered, statuses=statuses
+            )
         sleep(max(0, min(0.25, deadline - monotonic())))
 
 
@@ -385,9 +382,8 @@ def _dispatch_read_command(engine: Engine, args: argparse.Namespace) -> tuple[st
             return json.dumps(status.model_dump(mode="json")["pending_waits"], indent=2), 0
         return status.model_dump_json(indent=2), 0
     if args.command == "wait":
-        job_ids = tuple(dict.fromkeys(UUID(value) for value in args.job_id))
-        timeout = float(args.timeout) if args.timeout is not None else None
-        return _wait(engine, job_ids, timeout).model_dump_json(indent=2), 0
+        job_ids = [UUID(value) for value in args.job_id]
+        return _wait(engine, job_ids, args.timeout).model_dump_json(indent=2), 0
     if args.command == "events":
         events = engine.events(UUID(args.job_id), after_seq=args.after_seq, limit=args.limit)
         return json.dumps([event.model_dump(mode="json") for event in events], indent=2), 0
